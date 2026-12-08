@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use majik_key::{
-    KeyId, MajikContact, MajikContactMeta, MajikKey, MajikKeyJson, MnemonicLanguage,
-    SerializedIdentity, SerializedMajikContact,
+    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions,
+    MajikKeyJson, MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
 };
 use serde::Serialize;
 
@@ -381,9 +381,25 @@ impl<H: AccountHooks> KeyClient<H> {
         meta: Option<MajikContactMeta>,
         language: MnemonicLanguage,
     ) -> Result<CreatedAccount> {
+        let options = MajikKeyCreateOptions {
+            mnemonic_language: Some(language),
+            ..Default::default()
+        };
+        self.create_account_with_options(mnemonic, passphrase, label, meta, &options)
+    }
+
+    /// Create an account with the core key set and any additional registry algorithms.
+    pub fn create_account_with_options(
+        &mut self,
+        mnemonic: &str,
+        passphrase: &str,
+        label: Option<&str>,
+        meta: Option<MajikContactMeta>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<CreatedAccount> {
         self.with_error_event("createAccount", None, |c| {
-            let key = KeyManager::create_key(mnemonic, passphrase, label, language)?;
-            if c.own_accounts.contains_key(key.id()) {
+            let key = KeyManager::create_key_with_options(mnemonic, passphrase, label, options)?;
+            if c.own_accounts.contains_key(key.id()) || c.keys.has(key.id())? {
                 return Err(KeyClientError::DuplicateAccount);
             }
             let account = c.hooks.build_own_account(&key, meta)?;
@@ -408,9 +424,29 @@ impl<H: AccountHooks> KeyClient<H> {
         meta: Option<MajikContactMeta>,
         language: MnemonicLanguage,
     ) -> Result<ImportedAccount> {
+        let options = MajikKeyCreateOptions {
+            mnemonic_language: Some(language),
+            ..Default::default()
+        };
+        self.import_account_from_mnemonic_backup_with_options(
+            backup, mnemonic, passphrase, label, meta, &options,
+        )
+    }
+
+    /// Import a mnemonic backup while selecting additional registry algorithms.
+    pub fn import_account_from_mnemonic_backup_with_options(
+        &mut self,
+        backup: &str,
+        mnemonic: &str,
+        passphrase: &str,
+        label: Option<&str>,
+        meta: Option<MajikContactMeta>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<ImportedAccount> {
         self.with_error_event("importAccountFromMnemonicBackup", None, |c| {
-            let key = KeyManager::import_backup(backup, mnemonic, passphrase, label, language)?;
-            if c.own_accounts.contains_key(key.id()) {
+            let key =
+                KeyManager::import_backup_with_options(backup, mnemonic, passphrase, label, options)?;
+            if c.own_accounts.contains_key(key.id()) || c.keys.has(key.id())? {
                 return Err(KeyClientError::DuplicateAccount);
             }
             let account = c.hooks.build_own_account(&key, meta)?;
@@ -435,6 +471,25 @@ impl<H: AccountHooks> KeyClient<H> {
         meta: Option<MajikContactMeta>,
         language: MnemonicLanguage,
     ) -> Result<ImportedAccount> {
+        let options = MajikKeyCreateOptions {
+            mnemonic_language: Some(language),
+            ..Default::default()
+        };
+        self.replace_account_from_mnemonic_backup_with_options(
+            backup, mnemonic, passphrase, label, meta, &options,
+        )
+    }
+
+    /// Replace the active account using the supplied algorithm-selection options.
+    pub fn replace_account_from_mnemonic_backup_with_options(
+        &mut self,
+        backup: &str,
+        mnemonic: &str,
+        passphrase: &str,
+        label: Option<&str>,
+        meta: Option<MajikContactMeta>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<ImportedAccount> {
         self.with_error_event("replaceAccountFromMnemonicBackup", None, |c| {
             let current_id = c.own_order.first().cloned();
             let current_label = current_id
@@ -447,15 +502,15 @@ impl<H: AccountHooks> KeyClient<H> {
                 .map(str::to_string)
                 .or(current_label);
 
-            let key = KeyManager::import_backup(
+            let key = KeyManager::import_backup_with_options(
                 backup,
                 mnemonic,
                 passphrase,
                 final_label.as_deref(),
-                language,
+                options,
             )?;
             let new_id = key.id().to_string();
-            if c.own_accounts.contains_key(&new_id)
+            if (c.own_accounts.contains_key(&new_id) || c.keys.has(&new_id)?)
                 && current_id.as_deref() != Some(new_id.as_str())
             {
                 return Err(KeyClientError::DuplicateAccount);
@@ -482,6 +537,84 @@ impl<H: AccountHooks> KeyClient<H> {
     /// The account must be unlocked.
     pub fn export_account_mnemonic_backup(&self, id: &str, mnemonic: &str) -> Result<String> {
         self.keys.export_mnemonic_backup(id, mnemonic)
+    }
+
+    /// The complete set of algorithm IDs that this core version can create or enable.
+    pub fn supported_key_ids() -> Vec<KeyId> {
+        KeyManager::supported_keys()
+    }
+
+    /// Registry inventory for an account. No private key material is returned.
+    pub fn list_account_keys(&mut self, id: &str) -> Result<Vec<KeyInfo>> {
+        self.keys.list_keys(id)
+    }
+
+    pub fn has_account_key(&mut self, id: &str, key_id: KeyId) -> Result<bool> {
+        self.keys.has_key(id, key_id)
+    }
+
+    pub fn has_account_keys(&mut self, id: &str, key_ids: &[KeyId]) -> Result<bool> {
+        self.keys.has_keys(id, key_ids)
+    }
+
+    /// A keypair handle borrowing the account. Drop it before locking or mutating that account.
+    pub fn get_account_keypair(
+        &mut self,
+        id: &str,
+        key_id: KeyId,
+    ) -> Result<MajikKeypair<'_>> {
+        self.keys.get_keypair(id, key_id)
+    }
+
+    /// Add keys after account creation. The mnemonic proves deterministic provenance and the
+    /// current passphrase authorizes vault changes.
+    pub fn add_account_keys(
+        &mut self,
+        id: &str,
+        key_ids: &[KeyId],
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<Vec<KeyId>> {
+        self.with_error_event("addAccountKeys", Some(id), |c| {
+            c.keys.add_keys(id, key_ids, mnemonic, passphrase)
+        })
+    }
+
+    /// Export a locked, encrypted MJKKEY container. If the account was unlocked, emit the lock
+    /// event after the core has locked it, including when serialization or persistence fails.
+    pub fn export_account_mjkkey(&mut self, id: &str) -> Result<Vec<u8>> {
+        let was_unlocked = self.keys.get(id).is_some_and(MajikKey::is_unlocked);
+        let result = self.with_error_event("exportAccountMJKKEY", Some(id), |c| {
+            c.keys.export_mjkkey(id)
+        });
+        if was_unlocked {
+            self.emit(ClientEvent::Lock(id.to_string()));
+        }
+        result
+    }
+
+    /// Import a portable MJKKEY account. The core parser validates the file and keeps the
+    /// imported account locked; registration occurs only after duplicate detection.
+    pub fn import_account_mjkkey(
+        &mut self,
+        input: &[u8],
+        meta: Option<MajikContactMeta>,
+    ) -> Result<ImportedAccount> {
+        self.with_error_event("importAccountMJKKEY", None, |c| {
+            let key = KeyManager::import_mjkkey(input)?;
+            if c.own_accounts.contains_key(key.id()) || c.keys.has(key.id())? {
+                return Err(KeyClientError::DuplicateAccount);
+            }
+            let account = c.hooks.build_own_account(&key, meta)?;
+            let result = ImportedAccount {
+                id: key.id().to_string(),
+                fingerprint: key.fingerprint().to_string(),
+            };
+            c.keys.save(key)?;
+            c.register_own_account(account.clone())?;
+            c.emit(ClientEvent::NewAccount(account.to_json()));
+            Ok(result)
+        })
     }
 
     /// Register a pre-built account (TS `addOwnAccount`).
@@ -672,9 +805,30 @@ impl<H: AccountHooks> KeyClient<H> {
         id: &str,
         label: Option<&str>,
     ) -> Result<String> {
+        self.replace_passphrase_with_options(
+            backup,
+            mnemonic,
+            new_passphrase,
+            id,
+            label,
+            &MajikKeyCreateOptions::default(),
+        )
+    }
+
+    /// Re-derive an account under a new passphrase while preserving existing supported keys.
+    pub fn replace_passphrase_with_options(
+        &mut self,
+        backup: &str,
+        mnemonic: &str,
+        new_passphrase: &str,
+        id: &str,
+        label: Option<&str>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<String> {
         self.with_error_event("replacePassphrase", Some(id), |c| {
-            c.keys
-                .replace_passphrase(backup, mnemonic, new_passphrase, id, label, None)
+            c.keys.replace_passphrase_with_options(
+                backup, mnemonic, new_passphrase, id, label, options,
+            )
         })
     }
 

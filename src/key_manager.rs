@@ -5,7 +5,8 @@
 //! by `majik-key`'s own zeroizing types.
 
 use majik_key::{
-    MajikKey, MajikKeyCreateOptions, MajikKeyJson, MnemonicLanguage, SerializedIdentity,
+    KeyId, KeyInfo, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MajikKeypair,
+    MnemonicLanguage, SerializedIdentity,
 };
 
 use crate::error::{KeyClientError, Result};
@@ -53,12 +54,21 @@ impl KeyManager {
             mnemonic_language: Some(language),
             ..Default::default()
         };
-        Ok(MajikKey::create(mnemonic, passphrase, label, &options)?)
+        Self::create_key_with_options(mnemonic, passphrase, label, &options)
     }
 
-    /// Derive a key from a mnemonic backup WITHOUT saving it. The client uses this so it can
-    /// reject a duplicate account before anything is written. (The TS manager saved first, so a
-    /// rejected duplicate import had already overwritten the stored key.)
+    /// Create an account with the complete core registry plus caller-selected algorithms.
+    pub fn create_key_with_options(
+        mnemonic: &str,
+        passphrase: &str,
+        label: Option<&str>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<MajikKey> {
+        Ok(MajikKey::create(mnemonic, passphrase, label, options)?)
+    }
+
+    /// Derive a key from a mnemonic backup WITHOUT saving it. This lets the client reject
+    /// duplicate accounts before anything is written.
     pub fn import_backup(
         backup: &str,
         mnemonic: &str,
@@ -70,9 +80,30 @@ impl KeyManager {
             mnemonic_language: Some(language),
             ..Default::default()
         };
+        Self::import_backup_with_options(backup, mnemonic, passphrase, label, &options)
+    }
+
+    /// Restore an account using caller-selected registry algorithms.
+    pub fn import_backup_with_options(
+        backup: &str,
+        mnemonic: &str,
+        passphrase: &str,
+        label: Option<&str>,
+        options: &MajikKeyCreateOptions,
+    ) -> Result<MajikKey> {
         Ok(MajikKey::import_from_mnemonic_backup(
-            backup, mnemonic, passphrase, label, &options,
+            backup, mnemonic, passphrase, label, options,
         )?)
+    }
+
+    /// Parse a portable MJKKEY account container. Imported accounts are locked by the core crate.
+    pub fn import_mjkkey(input: &[u8]) -> Result<MajikKey> {
+        Ok(MajikKey::from_mjkkey(input)?)
+    }
+
+    /// Algorithms that this version of the core crate can actually create or enable.
+    pub fn supported_keys() -> Vec<KeyId> {
+        MajikKey::supported_keys()
     }
 
     /// Build a (locked, PBKDF2) key from a pre-registry `SerializedIdentity`.
@@ -239,6 +270,83 @@ impl KeyManager {
         &self.cache
     }
 
+    /// Registry inventory for one account. This contains metadata and public keys only.
+    pub fn list_keys(&mut self, id: &str) -> Result<Vec<KeyInfo>> {
+        let i = self.require_index(id)?;
+        Ok(self.cache[i].list_keys())
+    }
+
+    /// Whether an account contains a specific namespaced key ID.
+    pub fn has_key(&mut self, id: &str, key_id: KeyId) -> Result<bool> {
+        let i = self.require_index(id)?;
+        Ok(self.cache[i].has_key(key_id))
+    }
+
+    /// Whether an account contains every requested namespaced key ID.
+    pub fn has_keys(&mut self, id: &str, key_ids: &[KeyId]) -> Result<bool> {
+        let i = self.require_index(id)?;
+        Ok(self.cache[i].has_keys(key_ids))
+    }
+
+    /// Account-backed keypair handle. Its borrow prevents the account from being locked or
+    /// otherwise mutably accessed until the handle is dropped.
+    pub fn get_keypair(&mut self, id: &str, key_id: KeyId) -> Result<MajikKeypair<'_>> {
+        let i = self.require_index(id)?;
+        Ok(self.cache[i].get_keypair(key_id)?)
+    }
+
+    /// Add registry algorithms using the account mnemonic and current passphrase. The core
+    /// validates provenance and preserves the existing lock state; persistence failures restore
+    /// the original cached account.
+    pub fn add_keys(
+        &mut self,
+        id: &str,
+        key_ids: &[KeyId],
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<Vec<KeyId>> {
+        let i = self.require_index(id)?;
+        let original = self.cache[i].to_json();
+        let was_unlocked = self.cache[i].is_unlocked();
+        let added = self.cache[i].add_keys(key_ids, mnemonic, passphrase)?;
+        if added.is_empty() {
+            return Ok(added);
+        }
+
+        if let Err(persist_error) = self.persist_at(i) {
+            let mut restored = MajikKey::from_json(&original).map_err(|restore_error| {
+                KeyClientError::Invalid(format!(
+                    "Failed to persist added keys ({persist_error}) and failed to restore the cached account ({restore_error})"
+                ))
+            })?;
+            if was_unlocked {
+                restored.unlock(passphrase).map_err(|restore_error| {
+                    KeyClientError::Invalid(format!(
+                        "Failed to persist added keys ({persist_error}) and failed to restore the prior unlocked state ({restore_error})"
+                    ))
+                })?;
+            }
+            self.cache[i] = restored;
+            return Err(persist_error);
+        }
+
+        Ok(added)
+    }
+
+    /// Export a complete MJKKEY container. The core locks the account before serialization;
+    /// persist that lock transition even when encoding fails.
+    pub fn export_mjkkey(&mut self, id: &str) -> Result<Vec<u8>> {
+        let i = self.require_index(id)?;
+        let encoded = self.cache[i].to_mjkkey();
+        let persisted = self.persist_at(i);
+        match (encoded, persisted) {
+            (Ok(bytes), Ok(())) => Ok(bytes),
+            (Err(error), _) => Err(error.into()),
+            (Ok(_), Err(error)) => Err(error),
+        }
+    }
+
+    // ── Lock / unlock / passphrase ────────────────────────────────────────────
     // ── Lock / unlock ────────────────────────────────────────────────────────
 
     pub fn unlock(&mut self, id: &str, passphrase: &str) -> Result<()> {
@@ -287,11 +395,44 @@ impl KeyManager {
         }
     }
 
-    /// The key must be unlocked (enforced by `majik-key`).
+    /// Update an account passphrase without changing its original lock state. A hydrated
+    /// locked account is temporarily unlocked for the core operation and locked again before
+    /// persistence. On persistence failure, restore the original encrypted account snapshot.
     pub fn update_passphrase(&mut self, id: &str, current: &str, new: &str) -> Result<()> {
         let i = self.require_index(id)?;
-        self.cache[i].update_passphrase(current, new)?;
-        self.persist_at(i)
+        let original = self.cache[i].to_json();
+        let was_unlocked = self.cache[i].is_unlocked();
+
+        if !was_unlocked {
+            self.cache[i].unlock(current)?;
+        }
+        if let Err(error) = self.cache[i].update_passphrase(current, new) {
+            if !was_unlocked {
+                self.cache[i].lock();
+            }
+            return Err(error.into());
+        }
+        if !was_unlocked {
+            self.cache[i].lock();
+        }
+
+        if let Err(persist_error) = self.persist_at(i) {
+            let mut restored = MajikKey::from_json(&original).map_err(|restore_error| {
+                KeyClientError::Invalid(format!(
+                    "Failed to persist the passphrase update ({persist_error}) and failed to restore the previous account ({restore_error})"
+                ))
+            })?;
+            if was_unlocked {
+                restored.unlock(current).map_err(|restore_error| {
+                    KeyClientError::Invalid(format!(
+                        "Failed to persist the passphrase update ({persist_error}) and failed to restore the prior unlocked state ({restore_error})"
+                    ))
+                })?;
+            }
+            self.cache[i] = restored;
+            return Err(persist_error);
+        }
+        Ok(())
     }
 
     /// Recover an account whose passphrase is lost: re-derive from `backup` + `mnemonic` under a
@@ -307,6 +448,32 @@ impl KeyManager {
         expected_id: &str,
         label: Option<&str>,
         language: Option<MnemonicLanguage>,
+    ) -> Result<String> {
+        let options = MajikKeyCreateOptions {
+            mnemonic_language: language,
+            ..Default::default()
+        };
+        self.replace_passphrase_with_options(
+            backup,
+            mnemonic,
+            new_passphrase,
+            expected_id,
+            label,
+            &options,
+        )
+    }
+
+    /// Re-derive an account under a new passphrase while retaining all implemented registry
+    /// algorithms already stored on that account. Caller-requested algorithms are additive.
+    /// Opaque entries that this version cannot re-derive are rejected rather than discarded.
+    pub fn replace_passphrase_with_options(
+        &mut self,
+        backup: &str,
+        mnemonic: &str,
+        new_passphrase: &str,
+        expected_id: &str,
+        label: Option<&str>,
+        options: &MajikKeyCreateOptions,
     ) -> Result<String> {
         if backup.trim().is_empty() {
             return Err(KeyClientError::Invalid(
@@ -334,25 +501,49 @@ impl KeyManager {
         let resolved_label = label
             .map(str::to_string)
             .unwrap_or_else(|| self.cache[i].label().to_string());
-        let resolved_language = language.unwrap_or_else(|| self.cache[i].mnemonic_language());
+        let resolved_language = options
+            .mnemonic_language
+            .unwrap_or_else(|| self.cache[i].mnemonic_language());
+
+        let available_keys = self.cache[i].available_keys(None);
+        let existing_json = self.cache[i].to_json();
+        if let Some(entries) = existing_json.keys.as_ref() {
+            if let Some(opaque) = entries
+                .iter()
+                .find(|entry| !available_keys.iter().any(|id| id.as_str() == entry.id))
+            {
+                return Err(KeyClientError::Invalid(format!(
+                    "replacePassphrase: account contains registry entry \"{}\" that this Rust version cannot safely re-derive; use a compatible Majik Key version before replacing its passphrase",
+                    opaque.id
+                )));
+            }
+        }
+
+        let mut resolved_options = options.clone();
+        resolved_options.mnemonic_language = Some(resolved_language);
+        for key_id in available_keys {
+            if !resolved_options.keys.contains(&key_id) {
+                resolved_options.keys.push(key_id);
+            }
+        }
 
         let label_opt = if resolved_label.is_empty() {
             None
         } else {
             Some(resolved_label.as_str())
         };
-        let fresh = Self::import_backup(
+        let fresh = Self::import_backup_with_options(
             backup,
             mnemonic,
             new_passphrase,
             label_opt,
-            resolved_language,
+            &resolved_options,
         )?;
 
         if fresh.fingerprint() != existing_fingerprint {
             return Err(KeyClientError::Invalid(format!(
                 "replacePassphrase: fingerprint mismatch -- backup fingerprint \"{}\" does not \
-                 match stored account \"{}\"",
+                 match stored account \"{}\"" ,
                 fresh.fingerprint(),
                 existing_fingerprint
             )));

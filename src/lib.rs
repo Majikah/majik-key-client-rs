@@ -27,7 +27,8 @@ pub use events::{ClientEvent, EventBus, EventListener, ListenerId};
 pub use key_manager::{KeyManager, MigrationResult, SkippedItem};
 /// Re-exported from `majik-key` so every crate in the stack shares one `majik-contact` version.
 pub use majik_key::{
-    MajikContact, MajikContactMeta, MajikKeyJson, MnemonicLanguage, SerializedIdentity,
+    KeyFamily, KeyId, KeyInfo, KeyKind, KeyPurpose, KeyStatus, MajikContact, MajikContactMeta,
+    MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MnemonicLanguage, SerializedIdentity,
     SerializedMajikContact,
 };
 pub use memory::{MemoryClientStateRepo, MemoryKeystoreRepo};
