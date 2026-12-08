@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use majik_key::MnemonicLanguage;
+use majik_key::{KeyId, MajikKeyCreateOptions, MnemonicLanguage};
 use majik_key_client::{
     init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, MajikContact,
     MajikContactMeta, NoHooks, SharedConnection,
@@ -478,4 +478,125 @@ fn failing_registration_hook_rolls_back_the_in_memory_account() {
     assert!(matches!(err, KeyClientError::Invalid(_)));
     assert!(c.list_own_accounts().is_empty());
     assert!(c.get_active_account().is_none());
+}
+
+#[test]
+fn optional_registry_keys_and_live_keypair_handles_are_exposed() {
+    let mut c = memory_client();
+    let options = MajikKeyCreateOptions {
+        mnemonic_language: Some(MnemonicLanguage::En),
+        keys: vec![KeyId::MlKem1024, KeyId::MlDsa65],
+        ..Default::default()
+    };
+    let created = c
+        .create_account_with_options(MNEMONIC, PASS, Some("Extended"), None, &options)
+        .unwrap();
+
+    assert!(c
+        .has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
+    assert!(KeyClient::<NoHooks>::supported_key_ids().contains(&KeyId::MlDsa65));
+    let inventory = c.list_account_keys(&created.id).unwrap();
+    assert!(inventory.iter().any(|key| key.id == KeyId::MlKem1024));
+    assert!(inventory.iter().any(|key| key.id == KeyId::MlDsa65));
+
+    c.unlock_account(&created.id, PASS).unwrap();
+    let pair = c.get_account_keypair(&created.id, KeyId::MlDsa65).unwrap();
+    assert_eq!(pair.algorithm(), KeyId::MlDsa65);
+    assert!(!pair.public().unwrap().is_empty());
+    assert!(!pair.private().unwrap().is_empty());
+}
+
+#[test]
+fn adding_registry_keys_persists_without_changing_the_account_lock_state() {
+    let conn = shared_conn();
+    let id = {
+        let mut c = sqlite_client(&conn);
+        c.create_account(MNEMONIC, PASS, None, None, MnemonicLanguage::En)
+            .unwrap()
+            .id
+    };
+
+    let mut c = sqlite_client(&conn);
+    c.hydrate().unwrap();
+    assert!(!c.is_account_unlocked(&id));
+    let added = c
+        .add_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65], MNEMONIC, PASS)
+        .unwrap();
+    assert_eq!(added, vec![KeyId::MlKem1024, KeyId::MlDsa65]);
+    assert!(!c.is_account_unlocked(&id));
+    assert!(c
+        .has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
+
+    let mut restarted = sqlite_client(&conn);
+    restarted.hydrate().unwrap();
+    assert!(restarted
+        .has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
+}
+
+#[test]
+fn mjkkey_export_and_import_keep_accounts_locked() {
+    let mut source = memory_client();
+    let created = source
+        .create_account(MNEMONIC, PASS, Some("Portable"), None, MnemonicLanguage::En)
+        .unwrap();
+    assert!(source.is_account_unlocked(&created.id));
+
+    let bytes = source.export_account_mjkkey(&created.id).unwrap();
+    assert!(!source.is_account_unlocked(&created.id));
+
+    let mut destination = memory_client();
+    let imported = destination.import_account_mjkkey(&bytes, None).unwrap();
+    assert_eq!(imported.id, created.id);
+    assert_eq!(imported.fingerprint, created.fingerprint);
+    assert!(!destination.is_account_unlocked(&imported.id));
+    assert!(destination.verify_passphrase(&imported.id, PASS).unwrap());
+}
+
+#[test]
+fn locked_hydrated_account_can_update_passphrase_and_remains_locked() {
+    let conn = shared_conn();
+    let id = {
+        let mut c = sqlite_client(&conn);
+        c.create_account(MNEMONIC, PASS, None, None, MnemonicLanguage::En)
+            .unwrap()
+            .id
+    };
+
+    let mut hydrated = sqlite_client(&conn);
+    hydrated.hydrate().unwrap();
+    assert!(!hydrated.is_account_unlocked(&id));
+    hydrated.update_passphrase(&id, PASS, PASS2).unwrap();
+    assert!(!hydrated.is_account_unlocked(&id));
+    assert!(hydrated.verify_passphrase(&id, PASS2).unwrap());
+    assert!(!hydrated.verify_passphrase(&id, PASS).unwrap());
+}
+
+#[test]
+fn passphrase_replacement_preserves_optional_registry_keys() {
+    let mut c = memory_client();
+    let options = MajikKeyCreateOptions {
+        mnemonic_language: Some(MnemonicLanguage::En),
+        keys: vec![KeyId::MlKem1024, KeyId::MlDsa65],
+        ..Default::default()
+    };
+    let created = c
+        .create_account_with_options(MNEMONIC, PASS, Some("Extended"), None, &options)
+        .unwrap();
+    let backup = c
+        .export_account_mnemonic_backup(&created.id, MNEMONIC)
+        .unwrap();
+
+    c.lock_account(&created.id);
+    c.replace_passphrase_with_options(&backup, MNEMONIC, PASS2, &created.id, None, &options)
+        .unwrap();
+
+    assert!(c
+        .has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
+    c.lock_account(&created.id);
+    assert!(c.verify_passphrase(&created.id, PASS2).unwrap());
+    assert!(!c.verify_passphrase(&created.id, PASS).unwrap());
 }

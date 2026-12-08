@@ -1,18 +1,18 @@
 [package]
 name = "majik-key-client"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Account and session client for majik-key: key manager, client state, own-account registry, SQLite/in-memory repositories."
 license = "Apache-2.0"
 
 [dependencies]
-majik-key = "1.2.0"
+majik-key = { version = "1.3.0", git = "https://github.com/Majikah/majik-key-rs", rev = "06232018dceaa43e89e46736673e2663be5864b3" }
 rusqlite = "0.43.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"
-jiff = "1.0.3"
+jiff = "1.1.0"
 zeroize = { version = "1.9.2", features = ["derive", "serde"] }
 
 [dev-dependencies]

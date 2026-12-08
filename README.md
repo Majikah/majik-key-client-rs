@@ -27,15 +27,64 @@ src/
   key_manager.rs    KeyManager  - owns the unlocked-key cache
   state_manager.rs  ClientStateManager (+ account order)
   client.rs         KeyClient<H: AccountHooks> - the orchestrator (accounts are majik-contact MajikContacts)
-tests/client.rs     17 behavioural tests (real majik-key 1.2.0, real Argon2id/ML-KEM/ML-DSA)
+tests/client.rs     22 behavioural tests (real majik-key 1.3.0, real Argon2id/ML-KEM/ML-DSA)
 ```
 
-Requires `majik-key` 1.2.0 (re-exports `majik-contact` 0.2.0) and Rust 1.89 or newer.
+Requires `majik-key` 1.3.0 (re-exports `majik-contact` 0.2.0) and Rust 1.89 or newer.
+
+## Crypto-agile account operations
+
+The client keeps the original convenience methods and also exposes the complete
+`MajikKeyCreateOptions` model for optional algorithm selection:
+
+```rust
+use majik_key_client::{KeyClient, KeyId, MajikKeyCreateOptions, MnemonicLanguage, NoHooks};
+
+let mut client = KeyClient::in_memory(NoHooks);
+let options = MajikKeyCreateOptions {
+    mnemonic_language: Some(MnemonicLanguage::En),
+    keys: vec![KeyId::MlKem1024, KeyId::MlDsa65],
+    ..Default::default()
+};
+let account = client.create_account_with_options(
+    &mnemonic, &passphrase, Some("Extended"), None, &options,
+)?;
+
+let inventory = client.list_account_keys(&account.id)?;
+let pair = client.get_account_keypair(&account.id, KeyId::MlDsa65)?;
+let public_key = pair.public()?;
+// Drop the borrowed handle before mutating or locking the account.
+drop(pair);
+
+let added = client.add_account_keys(
+    &account.id, &[KeyId::Eth], &mnemonic, &passphrase,
+)?;
+# let _ = (inventory, public_key, added);
+```
+
+Registry reads are safe metadata/public-key operations. Account-backed keypair handles borrow
+the account, so Rust prevents a concurrent lock or mutation while a handle is alive. Private
+key access returns an owned zeroizing buffer.
+
+Encrypted account files can be exchanged as native MJKKEY containers:
+
+```rust
+let bytes = client.export_account_mjkkey(&account.id)?; // Locks and persists the account.
+let restored = client.import_account_mjkkey(&bytes, None)?; // Imported account remains locked.
+# let _ = restored;
+```
+
+Mnemonic-backup passphrase replacement retains the account's implemented registry algorithms.
+Opaque or unsupported entries that this crate cannot safely re-derive are rejected rather than
+silently discarded.
 
 Verify:
 
 ```
-cargo test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo doc --workspace --no-deps
 ```
 
 ---
