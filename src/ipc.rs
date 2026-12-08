@@ -11,8 +11,8 @@
 //! cross the boundary are the ones the user types (passphrase, mnemonic) on the way in.
 
 use majik_key::{
-    MajikContact, MajikContactMeta, MajikKeyJson, MnemonicLanguage, SerializedIdentity,
-    SerializedMajikContact,
+    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions,
+    MajikKeyJson, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -42,6 +42,10 @@ pub struct CreateAccountArgs {
     #[serde(default)]
     #[zeroize(skip)]
     pub language: Option<MnemonicLanguage>,
+    /// Optional additional registry algorithms; the core account key set is always retained.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub keys: Vec<KeyId>,
 }
 
 /// Used by both `import_account_from_mnemonic_backup` and `replace_account_from_mnemonic_backup`.
@@ -60,6 +64,10 @@ pub struct BackupAccountArgs {
     #[serde(default)]
     #[zeroize(skip)]
     pub language: Option<MnemonicLanguage>,
+    /// Optional additional registry algorithms; the core account key set is always retained.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub keys: Vec<KeyId>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -73,6 +81,10 @@ pub struct ReplacePassphraseArgs {
     #[serde(default)]
     #[zeroize(skip)]
     pub label: Option<String>,
+    /// Optional additional registry algorithms to enable on the replacement account.
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub keys: Vec<KeyId>,
 }
 
 #[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -82,6 +94,27 @@ pub struct UpdatePassphraseArgs {
     pub id: String,
     pub current_passphrase: String,
     pub new_passphrase: String,
+}
+
+/// Add registry algorithms to an existing account. Mnemonic and passphrase are secrets.
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct AddAccountKeysArgs {
+    #[zeroize(skip)]
+    pub id: String,
+    #[zeroize(skip)]
+    pub key_ids: Vec<KeyId>,
+    pub mnemonic: String,
+    pub passphrase: String,
+}
+
+/// Import a portable, encrypted MJKKEY account container.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportAccountMJKKEYArgs {
+    pub input: Vec<u8>,
+    #[serde(default)]
+    pub meta: Option<MajikContactMeta>,
 }
 
 // ─── Results ─────────────────────────────────────────────────────────────────
@@ -169,12 +202,17 @@ pub fn create_account<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &CreateAccountArgs,
 ) -> Result<CreatedAccount> {
-    c.create_account(
+    let options = MajikKeyCreateOptions {
+        mnemonic_language: Some(args.language.unwrap_or_default()),
+        keys: args.keys.clone(),
+        ..Default::default()
+    };
+    c.create_account_with_options(
         &args.mnemonic,
         &args.passphrase,
         args.label.as_deref(),
         args.meta.clone(),
-        args.language.unwrap_or_default(),
+        &options,
     )
 }
 
@@ -182,13 +220,18 @@ pub fn import_account_from_mnemonic_backup<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &BackupAccountArgs,
 ) -> Result<ImportedAccount> {
-    c.import_account_from_mnemonic_backup(
+    let options = MajikKeyCreateOptions {
+        mnemonic_language: Some(args.language.unwrap_or_default()),
+        keys: args.keys.clone(),
+        ..Default::default()
+    };
+    c.import_account_from_mnemonic_backup_with_options(
         &args.backup,
         &args.mnemonic,
         &args.passphrase,
         args.label.as_deref(),
         args.meta.clone(),
-        args.language.unwrap_or_default(),
+        &options,
     )
 }
 
@@ -196,13 +239,18 @@ pub fn replace_account_from_mnemonic_backup<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &BackupAccountArgs,
 ) -> Result<ImportedAccount> {
-    c.replace_account_from_mnemonic_backup(
+    let options = MajikKeyCreateOptions {
+        mnemonic_language: Some(args.language.unwrap_or_default()),
+        keys: args.keys.clone(),
+        ..Default::default()
+    };
+    c.replace_account_from_mnemonic_backup_with_options(
         &args.backup,
         &args.mnemonic,
         &args.passphrase,
         args.label.as_deref(),
         args.meta.clone(),
-        args.language.unwrap_or_default(),
+        &options,
     )
 }
 
@@ -286,12 +334,17 @@ pub fn replace_passphrase<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &ReplacePassphraseArgs,
 ) -> Result<String> {
-    c.replace_passphrase(
+    let options = MajikKeyCreateOptions {
+        keys: args.keys.clone(),
+        ..Default::default()
+    };
+    c.replace_passphrase_with_options(
         &args.backup,
         &args.mnemonic,
         &args.new_passphrase,
         &args.id,
         args.label.as_deref(),
+        &options,
     )
 }
 
@@ -302,6 +355,58 @@ pub fn ensure_identity_unlocked<H: AccountHooks>(c: &mut KeyClient<H>, id: &str)
 
 pub fn has_signing_capability<H: AccountHooks>(c: &KeyClient<H>, id: Option<&str>) -> bool {
     c.has_signing_capability(id)
+}
+
+/// Every algorithm ID this core version can create or enable.
+pub fn supported_key_ids() -> Vec<KeyId> {
+    MajikKey::supported_keys()
+}
+
+/// Registry inventory for an account. KeyInfo contains metadata and public keys only.
+pub fn list_account_keys<H: AccountHooks>(c: &mut KeyClient<H>, id: &str) -> Result<Vec<KeyInfo>> {
+    c.list_account_keys(id)
+}
+
+pub fn has_account_key<H: AccountHooks>(
+    c: &mut KeyClient<H>,
+    id: &str,
+    key_id: KeyId,
+) -> Result<bool> {
+    c.has_account_key(id, key_id)
+}
+
+pub fn has_account_keys<H: AccountHooks>(
+    c: &mut KeyClient<H>,
+    id: &str,
+    key_ids: &[KeyId],
+) -> Result<bool> {
+    c.has_account_keys(id, key_ids)
+}
+
+/// Add algorithms using both the account mnemonic and passphrase as provenance/authority proofs.
+pub fn add_account_keys<H: AccountHooks>(
+    c: &mut KeyClient<H>,
+    args: &AddAccountKeysArgs,
+) -> Result<Vec<KeyId>> {
+    c.add_account_keys(
+        &args.id,
+        &args.key_ids,
+        &args.mnemonic,
+        &args.passphrase,
+    )
+}
+
+/// Export a locked encrypted MJKKEY container. Private key bytes never leave the Rust account model.
+pub fn export_account_mjkkey<H: AccountHooks>(c: &mut KeyClient<H>, id: &str) -> Result<Vec<u8>> {
+    c.export_account_mjkkey(id)
+}
+
+/// Import a MJKKEY container. The resulting account remains locked.
+pub fn import_account_mjkkey<H: AccountHooks>(
+    c: &mut KeyClient<H>,
+    args: ImportAccountMJKKEYArgs,
+) -> Result<ImportedAccount> {
+    c.import_account_mjkkey(&args.input, args.meta)
 }
 
 pub fn reset_data<H: AccountHooks>(c: &mut KeyClient<H>) -> Result<()> {
