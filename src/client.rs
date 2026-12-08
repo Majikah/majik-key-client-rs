@@ -21,8 +21,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use majik_key::{
-    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions,
-    MajikKeyJson, MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
+    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
+    MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
 };
 use serde::Serialize;
 
@@ -444,8 +444,9 @@ impl<H: AccountHooks> KeyClient<H> {
         options: &MajikKeyCreateOptions,
     ) -> Result<ImportedAccount> {
         self.with_error_event("importAccountFromMnemonicBackup", None, |c| {
-            let key =
-                KeyManager::import_backup_with_options(backup, mnemonic, passphrase, label, options)?;
+            let key = KeyManager::import_backup_with_options(
+                backup, mnemonic, passphrase, label, options,
+            )?;
             if c.own_accounts.contains_key(key.id()) || c.keys.has(key.id())? {
                 return Err(KeyClientError::DuplicateAccount);
             }
@@ -558,11 +559,7 @@ impl<H: AccountHooks> KeyClient<H> {
     }
 
     /// A keypair handle borrowing the account. Drop it before locking or mutating that account.
-    pub fn get_account_keypair(
-        &mut self,
-        id: &str,
-        key_id: KeyId,
-    ) -> Result<MajikKeypair<'_>> {
+    pub fn get_account_keypair(&mut self, id: &str, key_id: KeyId) -> Result<MajikKeypair<'_>> {
         self.keys.get_keypair(id, key_id)
     }
 
@@ -827,7 +824,12 @@ impl<H: AccountHooks> KeyClient<H> {
     ) -> Result<String> {
         self.with_error_event("replacePassphrase", Some(id), |c| {
             c.keys.replace_passphrase_with_options(
-                backup, mnemonic, new_passphrase, id, label, options,
+                backup,
+                mnemonic,
+                new_passphrase,
+                id,
+                label,
+                options,
             )
         })
     }
