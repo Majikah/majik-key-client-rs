@@ -11,8 +11,8 @@
 //! cross the boundary are the ones the user types (passphrase, mnemonic) on the way in.
 
 use majik_key::{
-    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions,
-    MajikKeyJson, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
+    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
+    MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -388,12 +388,7 @@ pub fn add_account_keys<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &AddAccountKeysArgs,
 ) -> Result<Vec<KeyId>> {
-    c.add_account_keys(
-        &args.id,
-        &args.key_ids,
-        &args.mnemonic,
-        &args.passphrase,
-    )
+    c.add_account_keys(&args.id, &args.key_ids, &args.mnemonic, &args.passphrase)
 }
 
 /// Export a locked encrypted MJKKEY container. Private key bytes never leave the Rust account model.
