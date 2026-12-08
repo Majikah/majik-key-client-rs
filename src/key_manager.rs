@@ -5,8 +5,8 @@
 //! by `majik-key`'s own zeroizing types.
 
 use majik_key::{
-    KeyId, KeyInfo, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MajikKeypair,
-    MnemonicLanguage, SerializedIdentity,
+    KeyId, KeyInfo, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MnemonicLanguage,
+    SerializedIdentity,
 };
 
 use crate::error::{KeyClientError, Result};
@@ -542,7 +542,7 @@ impl KeyManager {
         if fresh.fingerprint() != existing_fingerprint {
             return Err(KeyClientError::Invalid(format!(
                 "replacePassphrase: fingerprint mismatch -- backup fingerprint \"{}\" does not \
-                 match stored account \"{}\"" ,
+                 match stored account \"{}\"",
                 fresh.fingerprint(),
                 existing_fingerprint
             )));
