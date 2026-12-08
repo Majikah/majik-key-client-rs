@@ -346,7 +346,6 @@ impl KeyManager {
         }
     }
 
-    // ── Lock / unlock / passphrase ────────────────────────────────────────────
     // ── Lock / unlock ────────────────────────────────────────────────────────
 
     pub fn unlock(&mut self, id: &str, passphrase: &str) -> Result<()> {
