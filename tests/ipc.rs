@@ -1,6 +1,6 @@
 //! The IPC surface, driven with the exact JSON the TypeScript layer sends.
 
-use majik_key::{MajikKeyJson, SerializedIdentity, SerializedMajikContact};
+use majik_key::{KeyId, MajikKeyJson, SerializedIdentity, SerializedMajikContact};
 use majik_key_client::ipc::{self, *};
 use majik_key_client::{ClientEvent, KeyClient, KeyClientError, NoHooks};
 use serde_json::json;
@@ -34,18 +34,21 @@ fn args_deserialise_from_camel_case_json_and_optional_fields_default() {
     let a: CreateAccountArgs =
         serde_json::from_value(json!({ "mnemonic": "m", "passphrase": "p" })).unwrap();
     assert!(a.label.is_none() && a.meta.is_none() && a.language.is_none());
+    assert!(a.keys.is_empty());
 
     let b: BackupAccountArgs = serde_json::from_value(json!({
         "backup": "b", "mnemonic": "m", "passphrase": "p", "language": "zh-cn"
     }))
     .unwrap();
     assert!(b.language.is_some());
+    assert!(b.keys.is_empty());
 
     let r: ReplacePassphraseArgs = serde_json::from_value(json!({
         "backup": "b", "mnemonic": "m", "newPassphrase": "n", "id": "x"
     }))
     .unwrap();
     assert_eq!(r.new_passphrase, "n");
+    assert!(r.keys.is_empty());
 
     let u: UpdatePassphraseArgs = serde_json::from_value(json!({
         "id": "x", "currentPassphrase": "a", "newPassphrase": "b"
@@ -207,6 +210,93 @@ fn add_own_account_accepts_a_serialized_contact_and_rejects_garbage() {
     bad.public_key_base64 = "!!!not base64!!!".into();
     let err = ipc::add_own_account(&mut dst, bad).unwrap_err();
     assert_eq!(err.kind(), "contact");
+}
+
+#[test]
+fn crypto_agile_account_creation_exposes_registry_metadata_and_mjkkey_transfer() {
+    let args: CreateAccountArgs = serde_json::from_value(json!({
+        "mnemonic": MNEMONIC,
+        "passphrase": PASS,
+        "label": "Crypto agile",
+        "language": "en",
+        "keys": ["pq:ml-kem-1024", "pq:ml-dsa-65"]
+    }))
+    .unwrap();
+
+    let mut source = client();
+    let created = ipc::create_account(&mut source, &args).unwrap();
+    assert!(ipc::has_account_key(&mut source, &created.id, KeyId::MlDsa65).unwrap());
+    assert!(ipc::has_account_keys(
+        &mut source,
+        &created.id,
+        &[KeyId::MlKem1024, KeyId::MlDsa65]
+    )
+    .unwrap());
+
+    let inventory = ipc::list_account_keys(&mut source, &created.id).unwrap();
+    assert!(inventory.iter().any(|entry| entry.id == KeyId::MlKem1024));
+    assert!(inventory.iter().any(|entry| entry.id == KeyId::MlDsa65));
+    assert!(ipc::supported_key_ids().contains(&KeyId::MlDsa65));
+
+    // MJKKEY export locks and persists the account before returning encrypted container bytes.
+    let bytes = ipc::export_account_mjkkey(&mut source, &created.id).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(!source.is_account_unlocked(&created.id));
+
+    let args: ImportAccountMJKKEYArgs = serde_json::from_value(json!({
+        "input": bytes,
+        "meta": { "label": "Restored" }
+    }))
+    .unwrap();
+    let mut destination = client();
+    let imported = ipc::import_account_mjkkey(&mut destination, args).unwrap();
+    assert_eq!(imported.id, created.id);
+    assert_eq!(imported.fingerprint, created.fingerprint);
+    assert!(!destination.is_account_unlocked(&imported.id));
+    assert!(ipc::verify_passphrase(&mut destination, &imported.id, PASS).unwrap());
+    assert!(ipc::has_account_keys(
+        &mut destination,
+        &imported.id,
+        &[KeyId::MlKem1024, KeyId::MlDsa65]
+    )
+    .unwrap());
+}
+
+#[test]
+fn add_account_keys_uses_both_proofs_and_preserves_lock_state() {
+    let mut c = client();
+    let id = ipc::create_account(&mut c, &create_args("Main"))
+        .unwrap()
+        .id;
+    ipc::lock_account(&mut c, &id);
+
+    let invalid: AddAccountKeysArgs = serde_json::from_value(json!({
+        "id": id,
+        "keyIds": ["pq:ml-kem-1024"],
+        "mnemonic": "not the account mnemonic",
+        "passphrase": PASS
+    }))
+    .unwrap();
+    assert!(ipc::add_account_keys(&mut c, &invalid).is_err());
+    assert!(!ipc::has_account_key(&mut c, &id, KeyId::MlKem1024).unwrap());
+    assert!(!c.is_account_unlocked(&id));
+
+    let valid: AddAccountKeysArgs = serde_json::from_value(json!({
+        "id": id,
+        "keyIds": ["pq:ml-kem-1024", "pq:ml-dsa-65"],
+        "mnemonic": MNEMONIC,
+        "passphrase": PASS
+    }))
+    .unwrap();
+    let added = ipc::add_account_keys(&mut c, &valid).unwrap();
+    assert_eq!(added, vec![KeyId::MlKem1024, KeyId::MlDsa65]);
+    assert!(!c.is_account_unlocked(&id));
+    assert!(ipc::has_account_keys(
+        &mut c,
+        &id,
+        &[KeyId::MlKem1024, KeyId::MlDsa65]
+    )
+    .unwrap());
 }
 
 #[test]
