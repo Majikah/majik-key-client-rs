@@ -78,6 +78,24 @@ Mnemonic-backup passphrase replacement retains the account's implemented registr
 Opaque or unsupported entries that this crate cannot safely re-derive are rejected rather than
 silently discarded.
 
+## Tauri and WebView IPC
+
+The transport-agnostic `ipc` module mirrors the account and registry operations without
+introducing a Tauri dependency. Account creation and mnemonic restore accept optional `keys`
+arrays of namespaced `KeyId` strings. Existing callers that omit `keys` retain the default
+core key set.
+
+The safe IPC registry surface includes `supported_key_ids`, `list_account_keys`,
+`has_account_key`, `has_account_keys`, and `add_account_keys`. Registry inventory returns
+algorithm metadata and public keys only. Deliberately, the IPC module does not expose
+`MajikKeypair::private()` or any plaintext private-key export; private-key access remains in
+trusted Rust code.
+
+`export_account_mjkkey` returns the complete encrypted MJKKEY container and locks the account
+before returning. `import_account_mjkkey` validates and stores the container as a locked
+account. The UI may save or transfer those encrypted bytes, but it must never treat the
+container as plaintext key material.
+
 Verify:
 
 ```
