@@ -480,7 +480,6 @@ fn failing_registration_hook_rolls_back_the_in_memory_account() {
     assert!(c.get_active_account().is_none());
 }
 
-
 #[test]
 fn optional_registry_keys_and_live_keypair_handles_are_exposed() {
     let mut c = memory_client();
@@ -493,7 +492,9 @@ fn optional_registry_keys_and_live_keypair_handles_are_exposed() {
         .create_account_with_options(MNEMONIC, PASS, Some("Extended"), None, &options)
         .unwrap();
 
-    assert!(c.has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
+    assert!(c
+        .has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
     assert!(KeyClient::supported_key_ids().contains(&KeyId::MlDsa65));
     let inventory = c.list_account_keys(&created.id).unwrap();
     assert!(inventory.iter().any(|key| key.id == KeyId::MlKem1024));
@@ -524,11 +525,15 @@ fn adding_registry_keys_persists_without_changing_the_account_lock_state() {
         .unwrap();
     assert_eq!(added, vec![KeyId::MlKem1024, KeyId::MlDsa65]);
     assert!(!c.is_account_unlocked(&id));
-    assert!(c.has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
+    assert!(c
+        .has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
 
     let mut restarted = sqlite_client(&conn);
     restarted.hydrate().unwrap();
-    assert!(restarted.has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
+    assert!(restarted
+        .has_account_keys(&id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
 }
 
 #[test]
@@ -580,13 +585,17 @@ fn passphrase_replacement_preserves_optional_registry_keys() {
     let created = c
         .create_account_with_options(MNEMONIC, PASS, Some("Extended"), None, &options)
         .unwrap();
-    let backup = c.export_account_mnemonic_backup(&created.id, MNEMONIC).unwrap();
+    let backup = c
+        .export_account_mnemonic_backup(&created.id, MNEMONIC)
+        .unwrap();
 
     c.lock_account(&created.id);
     c.replace_passphrase_with_options(&backup, MNEMONIC, PASS2, &created.id, None, &options)
         .unwrap();
 
-    assert!(c.has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
+    assert!(c
+        .has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65])
+        .unwrap());
     c.lock_account(&created.id);
     assert!(c.verify_passphrase(&created.id, PASS2).unwrap());
     assert!(!c.verify_passphrase(&created.id, PASS).unwrap());
