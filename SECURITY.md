@@ -34,6 +34,6 @@ issue before maintainers have had an opportunity to investigate.
 
 ## Validation
 
-Changes are expected to pass formatting, strict Clippy, all-feature tests with the lockfile,
+Changes are expected to pass formatting, strict Clippy, all-feature tests,
 documentation generation, and the declared Rust 1.89 MSRV job. These checks are implementation
 quality gates, not an independent cryptographic audit or certification.
