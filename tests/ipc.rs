@@ -291,12 +291,7 @@ fn add_account_keys_uses_both_proofs_and_preserves_lock_state() {
     let added = ipc::add_account_keys(&mut c, &valid).unwrap();
     assert_eq!(added, vec![KeyId::MlKem1024, KeyId::MlDsa65]);
     assert!(!c.is_account_unlocked(&id));
-    assert!(ipc::has_account_keys(
-        &mut c,
-        &id,
-        &[KeyId::MlKem1024, KeyId::MlDsa65]
-    )
-    .unwrap());
+    assert!(ipc::has_account_keys(&mut c, &id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
 }
 
 #[test]
