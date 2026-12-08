@@ -83,7 +83,7 @@ Verify:
 ```
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features --locked
+cargo test --workspace --all-features
 cargo doc --workspace --no-deps
 ```
 
