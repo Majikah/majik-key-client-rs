@@ -495,7 +495,7 @@ fn optional_registry_keys_and_live_keypair_handles_are_exposed() {
     assert!(c
         .has_account_keys(&created.id, &[KeyId::MlKem1024, KeyId::MlDsa65])
         .unwrap());
-    assert!(KeyClient::supported_key_ids().contains(&KeyId::MlDsa65));
+    assert!(KeyClient::<NoHooks>::supported_key_ids().contains(&KeyId::MlDsa65));
     let inventory = c.list_account_keys(&created.id).unwrap();
     assert!(inventory.iter().any(|key| key.id == KeyId::MlKem1024));
     assert!(inventory.iter().any(|key| key.id == KeyId::MlDsa65));
