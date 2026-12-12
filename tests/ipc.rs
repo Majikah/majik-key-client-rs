@@ -1,6 +1,6 @@
 //! The IPC surface, driven with the exact JSON the TypeScript layer sends.
 
-use majik_key::{MajikKeyJson, SerializedIdentity, SerializedMajikContact};
+use majik_key::{KeyId, MajikKeyJson, SerializedIdentity};
 use majik_key_client::ipc::{self, *};
 use majik_key_client::{ClientEvent, KeyClient, KeyClientError, NoHooks};
 use serde_json::json;
@@ -34,18 +34,21 @@ fn args_deserialise_from_camel_case_json_and_optional_fields_default() {
     let a: CreateAccountArgs =
         serde_json::from_value(json!({ "mnemonic": "m", "passphrase": "p" })).unwrap();
     assert!(a.label.is_none() && a.meta.is_none() && a.language.is_none());
+    assert!(a.keys.is_empty());
 
     let b: BackupAccountArgs = serde_json::from_value(json!({
         "backup": "b", "mnemonic": "m", "passphrase": "p", "language": "zh-cn"
     }))
     .unwrap();
     assert!(b.language.is_some());
+    assert!(b.keys.is_empty());
 
     let r: ReplacePassphraseArgs = serde_json::from_value(json!({
         "backup": "b", "mnemonic": "m", "newPassphrase": "n", "id": "x"
     }))
     .unwrap();
     assert_eq!(r.new_passphrase, "n");
+    assert!(r.keys.is_empty());
 
     let u: UpdatePassphraseArgs = serde_json::from_value(json!({
         "id": "x", "currentPassphrase": "a", "newPassphrase": "b"
@@ -97,7 +100,7 @@ fn snapshot_tracks_lock_state_and_order() {
     let b = ipc::create_account(&mut c, &b_args).unwrap().id;
 
     ipc::lock_account(&mut c, &a);
-    let s = ipc::snapshot(&c);
+    let s = ipc::snapshot(&c).unwrap();
     assert_eq!(s.accounts[0].id, a);
     let status = |id: &str| s.status.iter().find(|x| x.id == id).unwrap().clone();
     assert!(!status(&a).unlocked);
@@ -109,7 +112,7 @@ fn snapshot_tracks_lock_state_and_order() {
 
     assert!(ipc::set_active_account(&mut c, &b, true).unwrap());
     assert_eq!(
-        ipc::snapshot(&c).active_account_id.as_deref(),
+        ipc::snapshot(&c).unwrap().active_account_id.as_deref(),
         Some(b.as_str())
     );
 }
@@ -132,7 +135,7 @@ fn full_flow_through_ipc_functions() {
 
     ipc::update_account_label(&mut c, &id, "Renamed").unwrap();
     assert_eq!(
-        ipc::snapshot(&c).accounts[0]
+        ipc::snapshot(&c).unwrap().accounts[0]
             .meta
             .as_ref()
             .unwrap()
@@ -168,7 +171,7 @@ fn full_flow_through_ipc_functions() {
 
     assert!(ipc::has_signing_capability(&c, None));
     assert!(ipc::remove_own_account(&mut c, &id).unwrap());
-    assert!(ipc::snapshot(&c).accounts.is_empty());
+    assert!(ipc::snapshot(&c).unwrap().accounts.is_empty());
 }
 
 #[test]
@@ -193,20 +196,122 @@ fn backup_import_and_replace_through_ipc() {
 }
 
 #[test]
-fn add_own_account_accepts_a_serialized_contact_and_rejects_garbage() {
+fn add_own_account_accepts_v1_and_v2_contacts_and_rejects_garbage() {
     let mut src = client();
     ipc::create_account(&mut src, &create_args("Main")).unwrap();
-    let contact: SerializedMajikContact = ipc::snapshot(&src).accounts.remove(0);
+    let contact_v2 = ipc::snapshot(&src).unwrap().accounts.remove(0);
+    let contact_value = serde_json::to_value(&contact_v2).unwrap();
 
-    let mut dst = client();
-    ipc::add_own_account(&mut dst, contact.clone()).unwrap();
-    assert_eq!(ipc::snapshot(&dst).accounts.len(), 1);
+    // Canonical Contact V2 input is retained without dropping its algorithm-indexed keys.
+    let mut v2_destination = client();
+    ipc::add_own_account(&mut v2_destination, contact_value.clone()).unwrap();
+    let v2_snapshot = ipc::snapshot(&v2_destination).unwrap();
+    assert_eq!(v2_snapshot.accounts.len(), 1);
+    assert_eq!(v2_snapshot.accounts[0].schema_version, 2);
+    assert!(!v2_snapshot.accounts[0].keys.is_empty());
 
-    let mut bad = contact;
-    bad.id = "other".into();
-    bad.public_key_base64 = "!!!not base64!!!".into();
-    let err = ipc::add_own_account(&mut dst, bad).unwrap_err();
+    // Legacy unversioned V1 input remains accepted and is normalized to V2 on output.
+    let mut v1_value = contact_value.clone();
+    let object = v1_value.as_object_mut().unwrap();
+    object.remove("schemaVersion");
+    object.remove("keys");
+    let mut v1_destination = client();
+    ipc::add_own_account(&mut v1_destination, v1_value).unwrap();
+    let migrated = ipc::snapshot(&v1_destination).unwrap();
+    assert_eq!(migrated.accounts[0].schema_version, 2);
+    assert!(migrated.accounts[0]
+        .keys
+        .iter()
+        .any(|entry| entry.id == "pq:ml-dsa-87"));
+
+    // Contradictory or malformed V2 aliases are rejected rather than silently accepted.
+    let mut bad_value = contact_value;
+    bad_value["publicKeyBase64"] = json!("!!!not base64!!!");
+    let mut bad_destination = client();
+    let err = ipc::add_own_account(&mut bad_destination, bad_value).unwrap_err();
     assert_eq!(err.kind(), "contact");
+}
+
+#[test]
+fn crypto_agile_account_creation_exposes_registry_metadata_and_mjkkey_transfer() {
+    let args: CreateAccountArgs = serde_json::from_value(json!({
+        "mnemonic": MNEMONIC,
+        "passphrase": PASS,
+        "label": "Crypto agile",
+        "language": "en",
+        "keys": ["pq:ml-kem-1024", "pq:ml-dsa-65"]
+    }))
+    .unwrap();
+
+    let mut source = client();
+    let created = ipc::create_account(&mut source, &args).unwrap();
+    assert!(ipc::has_account_key(&mut source, &created.id, KeyId::MlDsa65).unwrap());
+    assert!(ipc::has_account_keys(
+        &mut source,
+        &created.id,
+        &[KeyId::MlKem1024, KeyId::MlDsa65]
+    )
+    .unwrap());
+
+    let inventory = ipc::list_account_keys(&mut source, &created.id).unwrap();
+    assert!(inventory.iter().any(|entry| entry.id == KeyId::MlKem1024));
+    assert!(inventory.iter().any(|entry| entry.id == KeyId::MlDsa65));
+    assert!(ipc::supported_key_ids().contains(&KeyId::MlDsa65));
+
+    // MJKKEY export locks and persists the account before returning encrypted container bytes.
+    let bytes = ipc::export_account_mjkkey(&mut source, &created.id).unwrap();
+    assert!(!bytes.is_empty());
+    assert!(!source.is_account_unlocked(&created.id));
+
+    let args: ImportAccountMJKKEYArgs = serde_json::from_value(json!({
+        "input": bytes,
+        "meta": { "label": "Restored" }
+    }))
+    .unwrap();
+    let mut destination = client();
+    let imported = ipc::import_account_mjkkey(&mut destination, args).unwrap();
+    assert_eq!(imported.id, created.id);
+    assert_eq!(imported.fingerprint, created.fingerprint);
+    assert!(!destination.is_account_unlocked(&imported.id));
+    assert!(ipc::verify_passphrase(&mut destination, &imported.id, PASS).unwrap());
+    assert!(ipc::has_account_keys(
+        &mut destination,
+        &imported.id,
+        &[KeyId::MlKem1024, KeyId::MlDsa65]
+    )
+    .unwrap());
+}
+
+#[test]
+fn add_account_keys_uses_both_proofs_and_preserves_lock_state() {
+    let mut c = client();
+    let id = ipc::create_account(&mut c, &create_args("Main"))
+        .unwrap()
+        .id;
+    ipc::lock_account(&mut c, &id);
+
+    let invalid: AddAccountKeysArgs = serde_json::from_value(json!({
+        "id": id,
+        "keyIds": ["pq:ml-kem-1024"],
+        "mnemonic": "not the account mnemonic",
+        "passphrase": PASS
+    }))
+    .unwrap();
+    assert!(ipc::add_account_keys(&mut c, &invalid).is_err());
+    assert!(!ipc::has_account_key(&mut c, &id, KeyId::MlKem1024).unwrap());
+    assert!(!c.is_account_unlocked(&id));
+
+    let valid: AddAccountKeysArgs = serde_json::from_value(json!({
+        "id": id,
+        "keyIds": ["pq:ml-kem-1024", "pq:ml-dsa-65"],
+        "mnemonic": MNEMONIC,
+        "passphrase": PASS
+    }))
+    .unwrap();
+    let added = ipc::add_account_keys(&mut c, &valid).unwrap();
+    assert_eq!(added, vec![KeyId::MlKem1024, KeyId::MlDsa65]);
+    assert!(!c.is_account_unlocked(&id));
+    assert!(ipc::has_account_keys(&mut c, &id, &[KeyId::MlKem1024, KeyId::MlDsa65]).unwrap());
 }
 
 #[test]
@@ -242,7 +347,7 @@ fn keystore_export_and_restore_rebuild_accounts_and_emit_events() {
     }));
     let report = ipc::keystore_restore(&mut b, rows).unwrap();
     assert_eq!(report.keys_loaded, 1);
-    let snap = ipc::snapshot(&b);
+    let snap = ipc::snapshot(&b).unwrap();
     assert_eq!(snap.active_account_id.as_deref(), Some(id.as_str()));
     assert!(!snap.status[0].unlocked, "restored keys come back locked");
     assert!(seen.lock().unwrap().contains(&"restore-backup".to_string()));
@@ -273,7 +378,7 @@ fn migrate_legacy_identities_reports_what_it_could_not_register() {
     assert_eq!(summary.migrated + summary.skipped, 2);
     assert!(summary.skipped >= 1, "the empty-id identity is rejected");
     // A legacy key has no ML-KEM material, so it cannot become an account.
-    assert!(ipc::snapshot(&c).accounts.is_empty());
+    assert!(ipc::snapshot(&c).unwrap().accounts.is_empty());
 }
 
 #[test]
@@ -282,7 +387,7 @@ fn reset_clears_everything_and_reports_through_snapshot() {
     ipc::create_account(&mut c, &create_args("Main")).unwrap();
     ipc::state_set(&mut c, "k", "v").unwrap();
     ipc::reset_data(&mut c).unwrap();
-    let s = ipc::snapshot(&c);
+    let s = ipc::snapshot(&c).unwrap();
     assert!(s.accounts.is_empty() && s.status.is_empty() && s.active_account_id.is_none());
     assert!(ipc::state_list(&c).is_empty());
 }

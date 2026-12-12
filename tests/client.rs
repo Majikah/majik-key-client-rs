@@ -410,17 +410,20 @@ fn own_account_is_a_full_majik_contact() {
     assert_eq!(acct.meta.notes.as_deref(), Some("hi"));
 
     // Persistent JSON form round-trips losslessly.
-    let round = MajikContact::from_json(acct.to_json()).unwrap();
+    let serialized = acct.to_json().unwrap();
+    let round = MajikContact::from_json(serde_json::to_value(&serialized).unwrap()).unwrap();
     assert_eq!(&round, acct);
 
     // Event payloads use the serialized contact.
-    let ev = ClientEvent::NewAccount(acct.to_json());
+    let ev = ClientEvent::NewAccount(serialized);
     let v = serde_json::to_value(&ev).unwrap();
     assert_eq!(v["type"], "new-account");
+    assert_eq!(v["payload"]["schemaVersion"], 2);
+    assert!(v["payload"]["keys"].is_array());
     assert!(v["payload"]["publicKeyBase64"].is_string());
     assert_eq!(v["payload"]["id"], created.id.as_str());
-    assert_eq!(c.list_own_accounts_json().len(), 1);
-    assert_eq!(c.active_account_json().unwrap().id, created.id);
+    assert_eq!(c.list_own_accounts_json().unwrap().len(), 1);
+    assert_eq!(c.active_account_json().unwrap().unwrap().id, created.id);
 }
 
 struct Recorder {

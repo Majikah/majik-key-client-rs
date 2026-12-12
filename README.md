@@ -27,10 +27,10 @@ src/
   key_manager.rs    KeyManager  - owns the unlocked-key cache
   state_manager.rs  ClientStateManager (+ account order)
   client.rs         KeyClient<H: AccountHooks> - the orchestrator (accounts are majik-contact MajikContacts)
-tests/client.rs     22 behavioural tests (real majik-key 1.3.0, real Argon2id/ML-KEM/ML-DSA)
+tests/client.rs     behavioural tests (majik-key 1.4.0, Contact V2, real Argon2id/ML-KEM/ML-DSA)
 ```
 
-Requires `majik-key` 1.3.0 (re-exports `majik-contact` 0.2.0) and Rust 1.89 or newer.
+Requires `majik-key` 1.4.0 (re-exports `majik-contact` 1.0.0) and Rust 1.89 or newer.
 
 ## Crypto-agile account operations
 
@@ -77,6 +77,26 @@ let restored = client.import_account_mjkkey(&bytes, None)?; // Imported account 
 Mnemonic-backup passphrase replacement retains the account's implemented registry algorithms.
 Opaque or unsupported entries that this crate cannot safely re-derive are rejected rather than
 silently discarded.
+
+## Tauri and WebView IPC
+
+The transport-agnostic `ipc` module mirrors the account and registry operations without
+introducing a Tauri dependency. Account snapshots and lifecycle events emit validated Contact V2
+payloads (`schemaVersion: 2` with canonical algorithm-indexed `keys`). Import accepts both legacy
+unversioned V1 and V2 serialized contacts; accepted V1 contacts are normalized to V2 on output. Account creation and mnemonic restore accept optional `keys`
+arrays of namespaced `KeyId` strings. Existing callers that omit `keys` retain the default
+core key set.
+
+The safe IPC registry surface includes `supported_key_ids`, `list_account_keys`,
+`has_account_key`, `has_account_keys`, and `add_account_keys`. Registry inventory returns
+algorithm metadata and public keys only. Deliberately, the IPC module does not expose
+`MajikKeypair::private()` or any plaintext private-key export; private-key access remains in
+trusted Rust code.
+
+`export_account_mjkkey` returns the complete encrypted MJKKEY container and locks the account
+before returning. `import_account_mjkkey` validates and stores the container as a locked
+account. The UI may save or transfer those encrypted bytes, but it must never treat the
+container as plaintext key material.
 
 Verify:
 
