@@ -16,9 +16,9 @@ use serde::Serialize;
     rename_all_fields = "camelCase"
 )]
 pub enum ClientEvent {
-    NewAccount(SerializedMajikContact),
+    NewAccount(SerializedMajikContactV2),
     RemovedAccount(String),
-    UpdatedAccount(SerializedMajikContact),
+    UpdatedAccount(SerializedMajikContactV2),
     ActiveAccountChange {
         active: Option<SerializedMajikContactV2>,
         previous: Option<String>,
