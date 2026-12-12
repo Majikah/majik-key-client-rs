@@ -55,7 +55,7 @@ fn a_ts_written_v2_key_loads_registers_unlocks_and_exports() {
         report.accounts_failed
     );
 
-    let snap = ipc::snapshot(&c);
+    let snap = ipc::snapshot(&c).unwrap();
     assert_eq!(snap.active_account_id.as_deref(), Some(id.as_str()));
     assert_eq!(
         snap.accounts[0].meta.as_ref().unwrap().label.as_deref(),
@@ -134,7 +134,7 @@ fn migrating_a_pre_registry_serialized_identity_with_real_data() {
     let id = k["id"].as_str().unwrap();
     println!(
         "accounts after migration: {}",
-        ipc::snapshot(&c).accounts.len()
+        ipc::snapshot(&c).unwrap().accounts.len()
     );
     println!("failed registrations: {:?}", summary.accounts_failed);
     assert!(c.key_manager().get(id).is_some());

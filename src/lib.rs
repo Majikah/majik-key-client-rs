@@ -29,7 +29,7 @@ pub use key_manager::{KeyManager, MigrationResult, SkippedItem};
 pub use majik_key::{
     KeyFamily, KeyId, KeyInfo, KeyKind, KeyPurpose, KeyStatus, MajikContact, MajikContactMeta,
     MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MnemonicLanguage, SerializedIdentity,
-    SerializedMajikContact,
+    SerializedMajikContact, SerializedMajikContactV2,
 };
 pub use memory::{MemoryClientStateRepo, MemoryKeystoreRepo};
 pub use sqlite::{

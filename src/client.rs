@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use majik_key::{
     KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
-    MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
+    MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContactV2,
 };
 use serde::Serialize;
 
@@ -272,7 +272,7 @@ impl<H: AccountHooks> KeyClient<H> {
             c.keys.bulk_restore_from_json(keys)?;
             let report = c.hydrate()?;
             c.emit(ClientEvent::RestoreBackup);
-            let active = c.active_account_json();
+            let active = c.active_account_json()?;
             c.emit(ClientEvent::ActiveAccountChange {
                 active,
                 previous: None,
@@ -410,7 +410,7 @@ impl<H: AccountHooks> KeyClient<H> {
             };
             c.keys.save(key)?;
             c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()));
+            c.emit(ClientEvent::NewAccount(account.to_json()?));
             Ok(created)
         })
     }
@@ -457,7 +457,7 @@ impl<H: AccountHooks> KeyClient<H> {
             };
             c.keys.save(key)?;
             c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()));
+            c.emit(ClientEvent::NewAccount(account.to_json()?));
             Ok(result)
         })
     }
@@ -530,7 +530,7 @@ impl<H: AccountHooks> KeyClient<H> {
             }
             c.register_own_account(account.clone())?;
             c.set_active_account(&new_id, true)?;
-            c.emit(ClientEvent::NewAccount(account.to_json()));
+            c.emit(ClientEvent::NewAccount(account.to_json()?));
             Ok(result)
         })
     }
@@ -609,7 +609,7 @@ impl<H: AccountHooks> KeyClient<H> {
             };
             c.keys.save(key)?;
             c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()));
+            c.emit(ClientEvent::NewAccount(account.to_json()?));
             Ok(result)
         })
     }
@@ -617,7 +617,7 @@ impl<H: AccountHooks> KeyClient<H> {
     /// Register a pre-built account (TS `addOwnAccount`).
     pub fn add_own_account(&mut self, account: MajikContact) -> Result<()> {
         self.register_own_account(account.clone())?;
-        self.emit(ClientEvent::NewAccount(account.to_json()));
+        self.emit(ClientEvent::NewAccount(account.to_json()?));
         Ok(())
     }
 
@@ -635,13 +635,17 @@ impl<H: AccountHooks> KeyClient<H> {
     }
 
     pub fn update_account_label(&mut self, id: &str, new_label: &str) -> Result<()> {
-        self.keys.update_label(id, new_label)?;
-        let updated = self.own_accounts.get_mut(id).map(|account| {
-            account.update_label(new_label);
-            account.to_json()
-        });
-        if let Some(account) = updated {
-            self.emit(ClientEvent::UpdatedAccount(account));
+        if let Some(existing) = self.own_accounts.get(id) {
+            // Validate and serialize a candidate before mutating either persisted state or cache.
+            let mut updated = existing.clone();
+            updated.update_label(new_label)?;
+            let serialized = updated.to_json()?;
+
+            self.keys.update_label(id, new_label)?;
+            self.own_accounts.insert(id.to_string(), updated);
+            self.emit(ClientEvent::UpdatedAccount(serialized));
+        } else {
+            self.keys.update_label(id, new_label)?;
         }
         Ok(())
     }
@@ -698,16 +702,18 @@ impl<H: AccountHooks> KeyClient<H> {
             .collect()
     }
 
-    /// Wire form for IPC (`MajikContact` itself is not `Serialize`).
-    pub fn list_own_accounts_json(&self) -> Vec<SerializedMajikContact> {
+    /// Validated Contact V2 wire form for IPC (`MajikContact` itself is not `Serialize`).
+    pub fn list_own_accounts_json(&self) -> Result<Vec<SerializedMajikContactV2>> {
         self.list_own_accounts()
             .into_iter()
-            .map(|a| a.to_json())
+            .map(|account| account.to_json().map_err(Into::into))
             .collect()
     }
 
-    pub fn active_account_json(&self) -> Option<SerializedMajikContact> {
-        self.get_active_account().map(|a| a.to_json())
+    pub fn active_account_json(&self) -> Result<Option<SerializedMajikContactV2>> {
+        self.get_active_account()
+            .map(|account| account.to_json().map_err(Into::into))
+            .transpose()
     }
 
     pub fn has_signing_capability(&self, account_id: Option<&str>) -> bool {
@@ -743,7 +749,7 @@ impl<H: AccountHooks> KeyClient<H> {
         self.persist_account_order();
 
         if previous.as_deref() != Some(id) {
-            let active = self.own_accounts.get(id).map(|a| a.to_json());
+            let active = self.own_accounts.get(id).map(|a| a.to_json()).transpose()?;
             self.emit(ClientEvent::ActiveAccountChange { active, previous });
         }
         Ok(true)

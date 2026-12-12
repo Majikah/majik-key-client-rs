@@ -4,7 +4,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
-use majik_key::SerializedMajikContact;
+use majik_key::SerializedMajikContactV2;
 use serde::Serialize;
 
 /// Wire format: `{ "type": "new-account", "payload": ... }` (names match the TS event names).
@@ -16,11 +16,11 @@ use serde::Serialize;
     rename_all_fields = "camelCase"
 )]
 pub enum ClientEvent {
-    NewAccount(SerializedMajikContact),
+    NewAccount(SerializedMajikContactV2),
     RemovedAccount(String),
-    UpdatedAccount(SerializedMajikContact),
+    UpdatedAccount(SerializedMajikContactV2),
     ActiveAccountChange {
-        active: Option<SerializedMajikContact>,
+        active: Option<SerializedMajikContactV2>,
         previous: Option<String>,
     },
     Unlock(String),
