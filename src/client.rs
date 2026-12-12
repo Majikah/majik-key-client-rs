@@ -635,10 +635,17 @@ impl<H: AccountHooks> KeyClient<H> {
     }
 
     pub fn update_account_label(&mut self, id: &str, new_label: &str) -> Result<()> {
-        self.keys.update_label(id, new_label)?;
-        if let Some(account) = self.own_accounts.get_mut(id) {
-            account.update_label(new_label)?;
-            self.emit(ClientEvent::UpdatedAccount(account.to_json()?));
+        if let Some(existing) = self.own_accounts.get(id) {
+            // Validate and serialize a candidate before mutating either persisted state or cache.
+            let mut updated = existing.clone();
+            updated.update_label(new_label)?;
+            let serialized = updated.to_json()?;
+
+            self.keys.update_label(id, new_label)?;
+            self.own_accounts.insert(id.to_string(), updated);
+            self.emit(ClientEvent::UpdatedAccount(serialized));
+        } else {
+            self.keys.update_label(id, new_label)?;
         }
         Ok(())
     }
