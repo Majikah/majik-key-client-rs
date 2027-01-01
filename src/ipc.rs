@@ -417,12 +417,7 @@ pub fn add_account_keypair<H: AccountHooks>(
     c: &mut KeyClient<H>,
     args: &AddAccountKeypairArgs,
 ) -> Result<KeyId> {
-    c.add_account_keypair(
-        &args.id,
-        &args.input,
-        &args.mnemonic,
-        &args.passphrase,
-    )
+    c.add_account_keypair(&args.id, &args.input, &args.mnemonic, &args.passphrase)
 }
 
 /// Export a locked encrypted MJKKEY container. Private key bytes never leave the Rust account model.

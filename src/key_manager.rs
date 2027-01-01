@@ -205,11 +205,7 @@ impl KeyManager {
     }
 
     /// Restore the durable side of a failed upsert or create-only insert.
-    fn restore_repo_snapshot(
-        &self,
-        id: &str,
-        snapshot: Option<&MajikKeyJson>,
-    ) -> Result<()> {
+    fn restore_repo_snapshot(&self, id: &str, snapshot: Option<&MajikKeyJson>) -> Result<()> {
         match snapshot {
             Some(previous) => self.repo.save(previous),
             None => {
@@ -258,10 +254,12 @@ impl KeyManager {
     pub fn save(&mut self, key: MajikKey) -> Result<()> {
         let id = key.id().to_string();
         let next = key.to_json();
-        let previous = self
-            .repo
-            .get_by_id(&id)?
-            .or_else(|| self.cache.iter().find(|cached| cached.id() == id).map(MajikKey::to_json));
+        let previous = self.repo.get_by_id(&id)?.or_else(|| {
+            self.cache
+                .iter()
+                .find(|cached| cached.id() == id)
+                .map(MajikKey::to_json)
+        });
 
         if let Err(error) = self.repo.save(&next) {
             if let Err(rollback_error) = self.restore_repo_snapshot(&id, previous.as_ref()) {

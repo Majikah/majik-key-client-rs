@@ -338,7 +338,8 @@ fn standalone_keypair_import_is_one_way_through_ipc() {
         },
         "mnemonic": MNEMONIC,
         "passphrase": PASS
-    })).unwrap();
+    }))
+    .unwrap();
 
     let imported = ipc::add_account_keypair(&mut client, &args).unwrap();
     assert_eq!(imported, KeyId::MlDsa65);

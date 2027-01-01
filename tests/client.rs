@@ -4,12 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions, MnemonicLanguage};
-use zeroize::Zeroize;
 use majik_key_client::{
     init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, MajikContact,
     MajikContactMeta, NoHooks, SharedConnection,
 };
 use rusqlite::Connection;
+use zeroize::Zeroize;
 
 const MNEMONIC: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -506,13 +506,24 @@ fn standalone_keypair_import_preserves_lock_state_and_validates_provenance() {
 
     let mut client = memory_client();
     let created = client
-        .create_account(MNEMONIC, PASS, Some("Destination"), None, MnemonicLanguage::En)
+        .create_account(
+            MNEMONIC,
+            PASS,
+            Some("Destination"),
+            None,
+            MnemonicLanguage::En,
+        )
         .unwrap();
     client.lock_account(&created.id);
 
     // A wrong mnemonic or passphrase cannot add a valid but foreign/un-authorized pair.
     assert!(client
-        .add_account_keypair(&created.id, &exported, "legal winner thank year wave sausage worth useful legal winner thank yellow", PASS)
+        .add_account_keypair(
+            &created.id,
+            &exported,
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            PASS,
+        )
         .is_err());
     assert!(client
         .add_account_keypair(&created.id, &exported, MNEMONIC, PASS2)
@@ -534,7 +545,13 @@ fn standalone_keypair_import_preserves_lock_state_and_validates_provenance() {
 fn client_composes_ordered_deduplicated_mjkc_and_disposes_private_material() {
     let mut client = memory_client();
     let created = client
-        .create_account(MNEMONIC, PASS, Some("Composition"), None, MnemonicLanguage::En)
+        .create_account(
+            MNEMONIC,
+            PASS,
+            Some("Composition"),
+            None,
+            MnemonicLanguage::En,
+        )
         .unwrap();
 
     let mut bundle = client
@@ -569,7 +586,13 @@ fn sqlite_registration_failure_rolls_back_the_new_encrypted_account_row() {
     .unwrap();
 
     let error = client
-        .create_account(MNEMONIC, PASS, Some("Failed registration"), None, MnemonicLanguage::En)
+        .create_account(
+            MNEMONIC,
+            PASS,
+            Some("Failed registration"),
+            None,
+            MnemonicLanguage::En,
+        )
         .unwrap_err();
     assert!(matches!(error, KeyClientError::Invalid(_)));
 
