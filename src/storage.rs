@@ -11,6 +11,17 @@ use crate::error::Result;
 
 pub trait KeystoreRepo: Send + Sync {
     fn save(&self, key: &MajikKeyJson) -> Result<()>;
+
+    /// Insert a new encrypted account without replacing an existing identifier.
+    ///
+    /// The default implementation is a best-effort check-then-save for custom adapters.
+    /// Adapters shared by multiple managers should override this with an atomic insert.
+    fn insert(&self, key: &MajikKeyJson) -> Result<()> {
+        if self.exists(&key.id)? {
+            return Err(crate::error::KeyClientError::DuplicateAccount);
+        }
+        self.save(key)
+    }
     fn get_by_id(&self, id: &str) -> Result<Option<MajikKeyJson>>;
     /// Insertion order (matches SQLite rowid order, which is what the TS adapter observes).
     fn list(&self) -> Result<Vec<MajikKeyJson>>;

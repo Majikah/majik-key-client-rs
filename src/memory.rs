@@ -24,6 +24,15 @@ impl MemoryKeystoreRepo {
 }
 
 impl KeystoreRepo for MemoryKeystoreRepo {
+    fn insert(&self, key: &MajikKeyJson) -> Result<()> {
+        let mut rows = lock(&self.rows)?;
+        if rows.iter().any(|row| row.id == key.id) {
+            return Err(KeyClientError::DuplicateAccount);
+        }
+        rows.push(key.clone());
+        Ok(())
+    }
+
     fn save(&self, key: &MajikKeyJson) -> Result<()> {
         let mut rows = lock(&self.rows)?;
         // INSERT OR REPLACE semantics: a replaced row moves to the end.
