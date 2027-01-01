@@ -282,6 +282,7 @@ fn events_fire_in_ts_order() {
             "unlock",
             "updated-account",
             "removed-account",
+            "active-account-change",
         ]
     );
 
