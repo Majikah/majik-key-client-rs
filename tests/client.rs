@@ -6,9 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MnemonicLanguage};
 use majik_key_client::{
-    init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, KeystoreRepo,
-    MajikContact, MajikContactMeta, MemoryClientStateRepo, MemoryKeystoreRepo, NoHooks,
-    SharedConnection,
+    init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, KeystoreRepo, MajikContact,
+    MajikContactMeta, MemoryClientStateRepo, MemoryKeystoreRepo, NoHooks, SharedConnection,
 };
 use rusqlite::Connection;
 use zeroize::Zeroize;
