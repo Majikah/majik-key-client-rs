@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MnemonicLanguage};
 use majik_key_client::{
-    init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, MajikContact,
-    MajikContactMeta, MemoryClientStateRepo, MemoryKeystoreRepo, NoHooks, SharedConnection,
-    KeystoreRepo,
+    init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, KeystoreRepo,
+    MajikContact, MajikContactMeta, MemoryClientStateRepo, MemoryKeystoreRepo, NoHooks,
+    SharedConnection,
 };
 use rusqlite::Connection;
 use zeroize::Zeroize;
@@ -38,7 +38,12 @@ struct FailAfterMutationRepo {
 }
 
 impl FailAfterMutationRepo {
-    fn new() -> (Self, Arc<MemoryKeystoreRepo>, Arc<AtomicBool>, Arc<AtomicBool>) {
+    fn new() -> (
+        Self,
+        Arc<MemoryKeystoreRepo>,
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+    ) {
         let inner = Arc::new(MemoryKeystoreRepo::new());
         let fail_after_save = Arc::new(AtomicBool::new(false));
         let fail_after_remove = Arc::new(AtomicBool::new(false));
@@ -109,8 +114,7 @@ impl KeystoreRepo for FailAfterMutationRepo {
     }
 }
 
-fn fault_injected_client(
-) -> (
+fn fault_injected_client() -> (
     KeyClient,
     Arc<MemoryKeystoreRepo>,
     Arc<AtomicBool>,
@@ -707,7 +711,13 @@ fn sqlite_registration_failure_rolls_back_the_new_encrypted_account_row() {
 fn partial_repository_save_restores_the_encrypted_registry_snapshot() {
     let (mut client, store, fail_after_save, _) = fault_injected_client();
     let created = client
-        .create_account(MNEMONIC, PASS, Some("Partial save"), None, MnemonicLanguage::En)
+        .create_account(
+            MNEMONIC,
+            PASS,
+            Some("Partial save"),
+            None,
+            MnemonicLanguage::En,
+        )
         .unwrap();
 
     fail_after_save.store(true, Ordering::SeqCst);
@@ -726,7 +736,13 @@ fn partial_repository_save_restores_the_encrypted_registry_snapshot() {
 fn partial_repository_remove_restores_the_durable_account_and_contact() {
     let (mut client, store, _, fail_after_remove) = fault_injected_client();
     let created = client
-        .create_account(MNEMONIC, PASS, Some("Partial delete"), None, MnemonicLanguage::En)
+        .create_account(
+            MNEMONIC,
+            PASS,
+            Some("Partial delete"),
+            None,
+            MnemonicLanguage::En,
+        )
         .unwrap();
 
     fail_after_remove.store(true, Ordering::SeqCst);
