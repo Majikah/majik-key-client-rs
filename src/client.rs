@@ -409,8 +409,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 fingerprint: key.fingerprint().to_string(),
                 backup: key.backup().to_string(),
             };
-            c.persist_and_register_new_account(key, account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(created)
         })
     }
@@ -455,8 +456,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 id: key.id().to_string(),
                 fingerprint: key.fingerprint().to_string(),
             };
-            c.persist_and_register_new_account(key, account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(result)
         })
     }
@@ -718,8 +720,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 id: key.id().to_string(),
                 fingerprint: key.fingerprint().to_string(),
             };
-            c.persist_and_register_new_account(key, account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(result)
         })
     }
