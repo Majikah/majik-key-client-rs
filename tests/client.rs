@@ -1,12 +1,14 @@
 //! Behavioural tests for the key client. Argon2id runs on every create/unlock, so Cargo.toml
 //! optimises dependencies even in dev builds; run with `cargo test` as usual.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions, MnemonicLanguage};
+use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MnemonicLanguage};
 use majik_key_client::{
     init_schema, AccountHooks, ClientEvent, KeyClient, KeyClientError, MajikContact,
-    MajikContactMeta, NoHooks, SharedConnection,
+    MajikContactMeta, MemoryClientStateRepo, MemoryKeystoreRepo, NoHooks, SharedConnection,
+    KeystoreRepo,
 };
 use rusqlite::Connection;
 use zeroize::Zeroize;
@@ -26,6 +28,101 @@ fn shared_conn() -> SharedConnection {
 
 fn sqlite_client(conn: &SharedConnection) -> KeyClient {
     KeyClient::with_sqlite(NoHooks, Arc::clone(conn)).unwrap()
+}
+
+/// A deterministic adapter fault injector: it commits a save/remove, then returns an error.
+struct FailAfterMutationRepo {
+    inner: Arc<MemoryKeystoreRepo>,
+    fail_after_save: Arc<AtomicBool>,
+    fail_after_remove: Arc<AtomicBool>,
+}
+
+impl FailAfterMutationRepo {
+    fn new() -> (Self, Arc<MemoryKeystoreRepo>, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let inner = Arc::new(MemoryKeystoreRepo::new());
+        let fail_after_save = Arc::new(AtomicBool::new(false));
+        let fail_after_remove = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner: Arc::clone(&inner),
+                fail_after_save: Arc::clone(&fail_after_save),
+                fail_after_remove: Arc::clone(&fail_after_remove),
+            },
+            inner,
+            fail_after_save,
+            fail_after_remove,
+        )
+    }
+}
+
+impl KeystoreRepo for FailAfterMutationRepo {
+    fn save(&self, key: &MajikKeyJson) -> majik_key_client::Result<()> {
+        self.inner.save(key)?;
+        if self.fail_after_save.swap(false, Ordering::SeqCst) {
+            return Err(KeyClientError::Storage(
+                "injected save failure after commit".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn get_by_id(&self, id: &str) -> majik_key_client::Result<Option<MajikKeyJson>> {
+        self.inner.get_by_id(id)
+    }
+
+    fn list(&self) -> majik_key_client::Result<Vec<MajikKeyJson>> {
+        self.inner.list()
+    }
+
+    fn remove(&self, id: &str) -> majik_key_client::Result<bool> {
+        let removed = self.inner.remove(id)?;
+        if self.fail_after_remove.swap(false, Ordering::SeqCst) {
+            return Err(KeyClientError::Storage(
+                "injected remove failure after commit".into(),
+            ));
+        }
+        Ok(removed)
+    }
+
+    fn clear(&self) -> majik_key_client::Result<()> {
+        self.inner.clear()
+    }
+
+    fn count(&self) -> majik_key_client::Result<usize> {
+        self.inner.count()
+    }
+
+    fn exists(&self, id: &str) -> majik_key_client::Result<bool> {
+        self.inner.exists(id)
+    }
+
+    fn bulk_save(&self, keys: &[MajikKeyJson]) -> majik_key_client::Result<()> {
+        self.inner.bulk_save(keys)
+    }
+
+    fn bulk_remove(&self, ids: &[String]) -> majik_key_client::Result<()> {
+        self.inner.bulk_remove(ids)
+    }
+
+    fn insert(&self, key: &MajikKeyJson) -> majik_key_client::Result<()> {
+        self.inner.insert(key)
+    }
+}
+
+fn fault_injected_client(
+) -> (
+    KeyClient,
+    Arc<MemoryKeystoreRepo>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
+    let (repo, inner, fail_after_save, fail_after_remove) = FailAfterMutationRepo::new();
+    let client = KeyClient::new(
+        NoHooks,
+        Box::new(repo),
+        Box::new(MemoryClientStateRepo::new()),
+    );
+    (client, inner, fail_after_save, fail_after_remove)
 }
 
 fn stored_json(conn: &SharedConnection, id: &str) -> String {
@@ -603,6 +700,42 @@ fn sqlite_registration_failure_rolls_back_the_new_encrypted_account_row() {
         .unwrap();
     assert_eq!(count, 0);
     assert!(client.list_own_accounts().is_empty());
+}
+
+#[test]
+fn partial_repository_save_restores_the_encrypted_registry_snapshot() {
+    let (mut client, store, fail_after_save, _) = fault_injected_client();
+    let created = client
+        .create_account(MNEMONIC, PASS, Some("Partial save"), None, MnemonicLanguage::En)
+        .unwrap();
+
+    fail_after_save.store(true, Ordering::SeqCst);
+    let error = client
+        .add_account_keys(&created.id, &[KeyId::MlDsa65], MNEMONIC, PASS)
+        .unwrap_err();
+    assert!(matches!(error, KeyClientError::Storage(_)));
+
+    assert!(!client.has_account_key(&created.id, KeyId::MlDsa65).unwrap());
+    let stored = store.get_by_id(&created.id).unwrap().unwrap();
+    let restored = MajikKey::from_json(&stored).unwrap();
+    assert!(!restored.available_keys(None).contains(&KeyId::MlDsa65));
+}
+
+#[test]
+fn partial_repository_remove_restores_the_durable_account_and_contact() {
+    let (mut client, store, _, fail_after_remove) = fault_injected_client();
+    let created = client
+        .create_account(MNEMONIC, PASS, Some("Partial delete"), None, MnemonicLanguage::En)
+        .unwrap();
+
+    fail_after_remove.store(true, Ordering::SeqCst);
+    let error = client.remove_own_account(&created.id).unwrap_err();
+    assert!(matches!(error, KeyClientError::Storage(_)));
+
+    assert!(client.get_own_account_by_id(&created.id).is_some());
+    assert!(store.exists(&created.id).unwrap());
+    let stored = store.get_by_id(&created.id).unwrap().unwrap();
+    assert_eq!(stored.label, "Partial delete");
 }
 
 #[test]
