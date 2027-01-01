@@ -315,6 +315,39 @@ fn add_account_keys_uses_both_proofs_and_preserves_lock_state() {
 }
 
 #[test]
+fn standalone_keypair_import_is_one_way_through_ipc() {
+    let options = majik_key::MajikKeyCreateOptions {
+        mnemonic_language: Some(majik_key::MnemonicLanguage::En),
+        keys: vec![KeyId::MlDsa65],
+        ..Default::default()
+    };
+    let source = majik_key::MajikKey::create(MNEMONIC, PASS, Some("IPC source"), &options).unwrap();
+    let source_pair = source.get_keypair(KeyId::MlDsa65).unwrap();
+    let pair_json = source_pair.to_json().unwrap();
+
+    let mut client = client();
+    let created = ipc::create_account(&mut client, &create_args("IPC destination")).unwrap();
+    ipc::lock_account(&mut client, &created.id);
+
+    let args: AddAccountKeypairArgs = serde_json::from_value(json!({
+        "id": created.id,
+        "input": {
+            "id": pair_json.id,
+            "public": pair_json.public,
+            "private": pair_json.private.as_slice()
+        },
+        "mnemonic": MNEMONIC,
+        "passphrase": PASS
+    }))
+    .unwrap();
+
+    let imported = ipc::add_account_keypair(&mut client, &args).unwrap();
+    assert_eq!(imported, KeyId::MlDsa65);
+    assert!(client.has_account_key(&created.id, KeyId::MlDsa65).unwrap());
+    assert!(!client.is_account_unlocked(&created.id));
+}
+
+#[test]
 fn state_ops_roundtrip() {
     let mut c = client();
     assert_eq!(ipc::state_get(&mut c, "k").unwrap(), None);

@@ -27,9 +27,11 @@ pub use events::{ClientEvent, EventBus, EventListener, ListenerId};
 pub use key_manager::{KeyManager, MigrationResult, SkippedItem};
 /// Re-exported from `majik-key` so every crate in the stack shares one `majik-contact` version.
 pub use majik_key::{
-    KeyFamily, KeyId, KeyInfo, KeyKind, KeyPurpose, KeyStatus, MajikContact, MajikContactMeta,
-    MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MnemonicLanguage, SerializedIdentity,
-    SerializedMajikContact, SerializedMajikContactV2,
+    CompositeKeyComponent, CompositeKeyPurpose, KeyFamily, KeyId, KeyInfo, KeyKind, KeyPurpose,
+    KeyStatus, MajikCompositeKeypair, MajikContact, MajikContactMeta, MajikKeyCreateOptions,
+    MajikKeyJson, MajikKeypair, MajikKeypairBase64Json, MajikKeypairInput, MajikKeypairJson,
+    MajikKeypairJsonInput, MnemonicLanguage, SerializedIdentity, SerializedMajikContact,
+    SerializedMajikContactV2,
 };
 pub use memory::{MemoryClientStateRepo, MemoryKeystoreRepo};
 pub use sqlite::{

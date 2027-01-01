@@ -27,10 +27,10 @@ src/
   key_manager.rs    KeyManager  - owns the unlocked-key cache
   state_manager.rs  ClientStateManager (+ account order)
   client.rs         KeyClient<H: AccountHooks> - the orchestrator (accounts are majik-contact MajikContacts)
-tests/client.rs     behavioural tests (majik-key 1.4.0, Contact V2, real Argon2id/ML-KEM/ML-DSA)
+tests/client.rs     behavioural tests (majik-key 1.6.0, Contact V2, real Argon2id/ML-KEM/ML-DSA)
 ```
 
-Requires `majik-key` 1.4.0 (re-exports `majik-contact` 1.0.0) and Rust 1.89 or newer.
+Requires `majik-key` 1.6.0 (re-exports `majik-contact` 1.0.0) and Rust 1.89 or newer.
 
 ## Crypto-agile account operations
 
@@ -66,6 +66,67 @@ Registry reads are safe metadata/public-key operations. Account-backed keypair h
 the account, so Rust prevents a concurrent lock or mutation while a handle is alive. Private
 key access returns an owned zeroizing buffer.
 
+### Standalone keypair import and MJKC v1 composition
+
+The Rust client exposes the standalone-keypair and generic-composition operations
+introduced by the TypeScript 1.6.0 client. Both delegate cryptographic validation
+and account-state rules to `majik-key 1.6.0`.
+
+A standalone pair is accepted only when the core validates its complete
+public/private material, proves that it was derived from the destination
+account's original mnemonic, and verifies the current vault passphrase. The
+account's existing locked/unlocked state is preserved.
+
+```rust
+use majik_key::{KeyId, MajikKey, MajikKeyCreateOptions};
+use zeroize::Zeroize;
+
+let source = MajikKey::create(
+    &mnemonic,
+    &passphrase,
+    Some("Source"),
+    &MajikKeyCreateOptions {
+        keys: vec![KeyId::MlDsa65],
+        ..Default::default()
+    },
+)?;
+let pair = source.get_keypair(KeyId::MlDsa65)?;
+let mut standalone = pair.to_json()?;
+drop(pair);
+
+let added = client.add_account_keypair(
+    &account_id,
+    &standalone,
+    &mnemonic,
+    &passphrase,
+)?;
+standalone.private.zeroize();
+# let _ = added;
+```
+
+To compose independently stored keypairs, use the detached MJKC v1 bundle:
+
+```rust
+let mut bundle = client.compose_account_keypair(
+    &account_id,
+    &[KeyId::Ed25519, KeyId::MlDsa87, KeyId::Ed25519],
+)?;
+
+assert_eq!(bundle.algorithms(), &[KeyId::Ed25519, KeyId::MlDsa87]);
+let public_bundle = bundle.public()?;
+let mut private_bundle = bundle.private()?;
+private_bundle.zeroize();
+bundle.destroy();
+# let _ = public_bundle;
+```
+
+MJKC preserves first-occurrence ordering and deduplicates repeated IDs. It is a
+container of independent keypairs, not a signature/KEM combiner and not an RFC
+10073 native composite algorithm. Native profiles remain distinct registry IDs
+such as `KeyId::CompositeMlDsa65Ed25519`. The returned MJKC bundle is detached
+from the account and remains usable after the account is locked; destroy it
+promptly when finished.
+
 Encrypted account files can be exchanged as native MJKKEY containers:
 
 ```rust
@@ -88,10 +149,12 @@ arrays of namespaced `KeyId` strings. Existing callers that omit `keys` retain t
 core key set.
 
 The safe IPC registry surface includes `supported_key_ids`, `list_account_keys`,
-`has_account_key`, `has_account_keys`, and `add_account_keys`. Registry inventory returns
-algorithm metadata and public keys only. Deliberately, the IPC module does not expose
-`MajikKeypair::private()` or any plaintext private-key export; private-key access remains in
-trusted Rust code.
+`has_account_key`, `has_account_keys`, `add_account_keys`, and the one-way
+`add_account_keypair` import operation. Registry inventory returns algorithm metadata and
+public keys only. The IPC module may accept a standalone keypair as inbound import after the
+caller supplies the original mnemonic and current passphrase, but it does not expose
+`MajikKeypair::private()`, standalone private-key exports, or private MJKC bundles to the
+webview. Plaintext private-key access remains in trusted Rust code.
 
 `export_account_mjkkey` returns the complete encrypted MJKKEY container and locks the account
 before returning. `import_account_mjkkey` validates and stores the container as a locked

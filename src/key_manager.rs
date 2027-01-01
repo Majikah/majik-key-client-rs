@@ -5,8 +5,8 @@
 //! by `majik-key`'s own zeroizing types.
 
 use majik_key::{
-    KeyId, KeyInfo, MajikKey, MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MnemonicLanguage,
-    SerializedIdentity,
+    KeyId, KeyInfo, MajikCompositeKeypair, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
+    MajikKeypair, MajikKeypairInput, MnemonicLanguage, SerializedIdentity,
 };
 
 use crate::error::{KeyClientError, Result};
@@ -172,6 +172,49 @@ impl KeyManager {
         self.repo.save(&self.cache[index].to_json())
     }
 
+    /// Restore the encrypted row and the in-memory account after a failed mutation.
+    /// The previous unlocked state is restored only when the supplied passphrase still matches.
+    fn restore_snapshot(
+        &mut self,
+        index: usize,
+        snapshot: &MajikKeyJson,
+        was_unlocked: bool,
+        passphrase: Option<&str>,
+    ) -> Result<()> {
+        let mut restored = MajikKey::from_json(snapshot)?;
+        let unlock_error = if was_unlocked {
+            match passphrase {
+                Some(passphrase) if restored.verify(passphrase) => {
+                    restored.unlock(passphrase).err().map(KeyClientError::from)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        // Restore memory before attempting the adapter write, so a second failure does not
+        // leave the cache containing the partially mutated object.
+        self.cache[index] = restored;
+        self.repo.save(snapshot)?;
+
+        if let Some(error) = unlock_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Restore the durable side of a failed upsert or create-only insert.
+    fn restore_repo_snapshot(&self, id: &str, snapshot: Option<&MajikKeyJson>) -> Result<()> {
+        match snapshot {
+            Some(previous) => self.repo.save(previous),
+            None => {
+                self.repo.remove(id)?;
+                Ok(())
+            }
+        }
+    }
+
     // ── Hydration / persistence ──────────────────────────────────────────────
 
     /// Reload every stored key into the cache. Malformed keys are skipped and reported
@@ -206,10 +249,76 @@ impl KeyManager {
         Ok(())
     }
 
-    /// Persist then cache. Takes ownership of the key.
+    /// Persist an upsert. The previous row is restored if an adapter writes and then reports
+    /// failure; the in-memory cache is replaced only after the write succeeds.
     pub fn save(&mut self, key: MajikKey) -> Result<()> {
-        self.repo.save(&key.to_json())?;
+        let id = key.id().to_string();
+        let next = key.to_json();
+        let previous = self.repo.get_by_id(&id)?.or_else(|| {
+            self.cache
+                .iter()
+                .find(|cached| cached.id() == id)
+                .map(MajikKey::to_json)
+        });
+
+        if let Err(error) = self.repo.save(&next) {
+            if let Err(rollback_error) = self.restore_repo_snapshot(&id, previous.as_ref()) {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to persist account {id} ({error}); restoring the previous durable snapshot also failed ({rollback_error})"
+                )));
+            }
+            return Err(error);
+        }
+
         self.upsert_cache(key);
+        Ok(())
+    }
+
+    /// Persist a new account without replacing an existing account identifier.
+    ///
+    /// The built-in repositories implement an atomic insert. Custom adapters shared by
+    /// multiple managers should override KeystoreRepo::insert with equivalent semantics.
+    pub fn save_new(&mut self, key: MajikKey) -> Result<()> {
+        let id = key.id().to_string();
+        if self.repo.exists(&id)? || self.cache.iter().any(|cached| cached.id() == id) {
+            return Err(KeyClientError::DuplicateAccount);
+        }
+
+        let json = key.to_json();
+        match self.repo.insert(&json) {
+            Ok(()) => {
+                self.upsert_cache(key);
+                Ok(())
+            }
+            Err(KeyClientError::DuplicateAccount) => Err(KeyClientError::DuplicateAccount),
+            Err(error) => {
+                if let Err(rollback_error) = self.repo.remove(&id) {
+                    return Err(KeyClientError::Invalid(format!(
+                        "Failed to insert new account {id} ({error}); removing a possible partial write also failed ({rollback_error})"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Restore a previously exported encrypted account snapshot after a higher-level
+    /// transaction fails. If the optional passphrase is valid, the restored cache is unlocked;
+    /// otherwise it remains safely locked.
+    pub fn restore_from_json(
+        &mut self,
+        snapshot: &MajikKeyJson,
+        passphrase: Option<&str>,
+    ) -> Result<()> {
+        let mut restored = MajikKey::from_json(snapshot)?;
+        if let Some(passphrase) = passphrase {
+            if restored.verify(passphrase) {
+                restored.unlock(passphrase)?;
+            }
+        }
+
+        self.upsert_cache(restored);
+        self.repo.save(snapshot)?;
         Ok(())
     }
 
@@ -232,8 +341,25 @@ impl KeyManager {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<()> {
-        self.repo.remove(id)?;
-        self.cache.retain(|k| k.id() != id);
+        let index = self.cache.iter().position(|key| key.id() == id);
+        let previous = self
+            .repo
+            .get_by_id(id)?
+            .or_else(|| index.map(|i| self.cache[i].to_json()));
+
+        if let Err(error) = self.repo.remove(id) {
+            if let Err(rollback_error) = self.restore_repo_snapshot(id, previous.as_ref()) {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to remove account {id} ({error}); restoring its durable snapshot also failed ({rollback_error})"
+                )));
+            }
+            return Err(error);
+        }
+
+        if let Some(index) = index {
+            self.cache[index].lock();
+        }
+        self.cache.retain(|key| key.id() != id);
         Ok(())
     }
 
@@ -314,23 +440,57 @@ impl KeyManager {
         }
 
         if let Err(persist_error) = self.persist_at(i) {
-            let mut restored = MajikKey::from_json(&original).map_err(|restore_error| {
-                KeyClientError::Invalid(format!(
-                    "Failed to persist added keys ({persist_error}) and failed to restore the cached account ({restore_error})"
-                ))
-            })?;
-            if was_unlocked {
-                restored.unlock(passphrase).map_err(|restore_error| {
-                    KeyClientError::Invalid(format!(
-                        "Failed to persist added keys ({persist_error}) and failed to restore the prior unlocked state ({restore_error})"
-                    ))
-                })?;
+            if let Err(rollback_error) =
+                self.restore_snapshot(i, &original, was_unlocked, Some(passphrase))
+            {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to persist added account keys ({persist_error}); snapshot rollback failed ({rollback_error})"
+                )));
             }
-            self.cache[i] = restored;
             return Err(persist_error);
         }
 
         Ok(added)
+    }
+
+    /// Import a standalone keypair after the core validates its full key material, deterministic
+    /// mnemonic provenance, and authority to modify the destination vault.
+    /// The core preserves the account's previous lock state.
+    pub fn add_keypair<'a, 'key: 'a>(
+        &mut self,
+        id: &str,
+        input: impl Into<MajikKeypairInput<'a, 'key>>,
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<KeyId> {
+        let i = self.require_index(id)?;
+        let original = self.cache[i].to_json();
+        let was_unlocked = self.cache[i].is_unlocked();
+        let added = self.cache[i].add_keypair(input, mnemonic, passphrase)?;
+
+        if let Err(persist_error) = self.persist_at(i) {
+            if let Err(rollback_error) =
+                self.restore_snapshot(i, &original, was_unlocked, Some(passphrase))
+            {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to persist imported keypair ({persist_error}); snapshot rollback failed ({rollback_error})"
+                )));
+            }
+            return Err(persist_error);
+        }
+
+        Ok(added)
+    }
+
+    /// Compose independently stored keypairs into a detached MJKC v1 bundle.
+    /// The account must be unlocked and the returned private material is caller-owned.
+    pub fn compose_keypair(
+        &mut self,
+        id: &str,
+        key_ids: &[KeyId],
+    ) -> Result<MajikCompositeKeypair> {
+        let i = self.require_index(id)?;
+        Ok(self.cache[i].compose_keypair(key_ids)?)
     }
 
     /// Export a complete MJKKEY container. The core locks the account before serialization;
@@ -416,19 +576,13 @@ impl KeyManager {
         }
 
         if let Err(persist_error) = self.persist_at(i) {
-            let mut restored = MajikKey::from_json(&original).map_err(|restore_error| {
-                KeyClientError::Invalid(format!(
-                    "Failed to persist the passphrase update ({persist_error}) and failed to restore the previous account ({restore_error})"
-                ))
-            })?;
-            if was_unlocked {
-                restored.unlock(current).map_err(|restore_error| {
-                    KeyClientError::Invalid(format!(
-                        "Failed to persist the passphrase update ({persist_error}) and failed to restore the prior unlocked state ({restore_error})"
-                    ))
-                })?;
+            if let Err(rollback_error) =
+                self.restore_snapshot(i, &original, was_unlocked, Some(current))
+            {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to persist the passphrase update ({persist_error}); snapshot rollback failed ({rollback_error})"
+                )));
             }
-            self.cache[i] = restored;
             return Err(persist_error);
         }
         Ok(())
@@ -548,13 +702,38 @@ impl KeyManager {
             )));
         }
 
-        let fresh_id = fresh.id().to_string();
-        self.repo.save(&fresh.to_json())?;
-        if existing_id != fresh_id {
-            self.repo.remove(&existing_id)?;
-            self.cache.retain(|k| k.id() != existing_id);
+        let mut fresh = fresh;
+        let was_unlocked = self.cache[i].is_unlocked();
+        if !was_unlocked {
+            fresh.lock();
         }
-        self.upsert_cache(fresh);
+
+        let fresh_id = fresh.id().to_string();
+        if fresh_id == existing_id {
+            let original = self.cache[i].to_json();
+            if let Err(error) = self.repo.save(&fresh.to_json()) {
+                if let Err(rollback_error) = self.repo.save(&original) {
+                    return Err(KeyClientError::Invalid(format!(
+                        "Failed to replace account passphrase ({error}); restoring the previous encrypted row also failed ({rollback_error})"
+                    )));
+                }
+                return Err(error);
+            }
+            self.cache[i] = fresh;
+        } else {
+            if self.repo.exists(&fresh_id)? || self.cache.iter().any(|key| key.id() == fresh_id) {
+                return Err(KeyClientError::DuplicateAccount);
+            }
+            self.save_new(fresh)?;
+            if let Err(error) = self.delete(&existing_id) {
+                if let Err(rollback_error) = self.delete(&fresh_id) {
+                    return Err(KeyClientError::Invalid(format!(
+                        "Failed to remove the previous account after passphrase replacement ({error}); removing the replacement row also failed ({rollback_error})"
+                    )));
+                }
+                return Err(error);
+            }
+        }
         Ok(fresh_id)
     }
 
@@ -562,8 +741,20 @@ impl KeyManager {
         let i = self
             .position(id)
             .ok_or_else(|| KeyClientError::AccountNotFound(id.to_string()))?;
+        let original = self.cache[i].to_json();
+        let original_label = self.cache[i].label().to_string();
+
         self.cache[i].update_label(new_label)?;
-        self.persist_at(i)
+        if let Err(error) = self.persist_at(i) {
+            self.cache[i].update_label(&original_label)?;
+            if let Err(rollback_error) = self.repo.save(&original) {
+                return Err(KeyClientError::Invalid(format!(
+                    "Failed to persist account label ({error}); restoring the previous label row also failed ({rollback_error})"
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     // ── Backups ──────────────────────────────────────────────────────────────

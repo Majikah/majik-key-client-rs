@@ -21,8 +21,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use majik_key::{
-    KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
-    MajikKeypair, MnemonicLanguage, SerializedIdentity, SerializedMajikContactV2,
+    KeyId, KeyInfo, MajikCompositeKeypair, MajikContact, MajikContactMeta, MajikKey,
+    MajikKeyCreateOptions, MajikKeyJson, MajikKeypair, MajikKeypairInput, MnemonicLanguage,
+    SerializedIdentity, SerializedMajikContactV2,
 };
 use serde::Serialize;
 
@@ -408,9 +409,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 fingerprint: key.fingerprint().to_string(),
                 backup: key.backup().to_string(),
             };
-            c.keys.save(key)?;
-            c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(created)
         })
     }
@@ -455,9 +456,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 id: key.id().to_string(),
                 fingerprint: key.fingerprint().to_string(),
             };
-            c.keys.save(key)?;
-            c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(result)
         })
     }
@@ -482,6 +483,11 @@ impl<H: AccountHooks> KeyClient<H> {
     }
 
     /// Replace the active account using the supplied algorithm-selection options.
+    ///
+    /// The backup is fully reconstructed before storage is changed. A same-ID replacement
+    /// preserves the existing account's lock state; a different-ID replacement is persisted
+    /// and registered before the previous active account is removed. Failed registration or
+    /// removal compensates the storage and application-hook changes.
     pub fn replace_account_from_mnemonic_backup_with_options(
         &mut self,
         backup: &str,
@@ -493,17 +499,29 @@ impl<H: AccountHooks> KeyClient<H> {
     ) -> Result<ImportedAccount> {
         self.with_error_event("replaceAccountFromMnemonicBackup", None, |c| {
             let current_id = c.own_order.first().cloned();
-            let current_label = current_id
+            let current_contact = current_id
                 .as_ref()
                 .and_then(|id| c.own_accounts.get(id))
-                .and_then(|a| a.meta.label.clone());
+                .cloned();
+            let previous_order = c.own_order.clone();
+            let current_snapshot = current_id
+                .as_deref()
+                .and_then(|id| c.keys.get(id).map(MajikKey::to_json));
+            let current_was_unlocked = current_id
+                .as_deref()
+                .and_then(|id| c.keys.get(id))
+                .is_some_and(MajikKey::is_unlocked);
+
+            let current_label = current_contact
+                .as_ref()
+                .and_then(|account| account.meta.label.clone());
             let final_label = label
                 .map(str::trim)
-                .filter(|l| !l.is_empty())
+                .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .or(current_label);
 
-            let key = KeyManager::import_backup_with_options(
+            let mut key = KeyManager::import_backup_with_options(
                 backup,
                 mnemonic,
                 passphrase,
@@ -511,10 +529,16 @@ impl<H: AccountHooks> KeyClient<H> {
                 options,
             )?;
             let new_id = key.id().to_string();
-            if (c.own_accounts.contains_key(&new_id) || c.keys.has(&new_id)?)
-                && current_id.as_deref() != Some(new_id.as_str())
+            let same_account = current_id.as_deref() == Some(new_id.as_str());
+
+            if !same_account
+                && (c.own_accounts.contains_key(&new_id) || c.keys.has(&new_id)?)
             {
                 return Err(KeyClientError::DuplicateAccount);
+            }
+
+            if same_account && !current_was_unlocked {
+                key.lock();
             }
 
             let account = c.hooks.build_own_account(&key, meta)?;
@@ -522,14 +546,70 @@ impl<H: AccountHooks> KeyClient<H> {
                 id: new_id.clone(),
                 fingerprint: key.fingerprint().to_string(),
             };
-            c.keys.save(key)?;
-            if let Some(cur) = current_id.as_deref() {
-                if cur != new_id {
-                    c.remove_own_account(cur)?;
+
+            if same_account {
+                let snapshot = current_snapshot.as_ref().ok_or_else(|| {
+                    KeyClientError::AccountNotFound(new_id.clone())
+                })?;
+
+                c.keys.save(key)?;
+                if let Err(registration_error) = c.register_own_account(account.clone()) {
+                    let restore = c.keys.restore_from_json(
+                        snapshot,
+                        current_was_unlocked.then_some(passphrase),
+                    );
+                    if let Err(rollback_error) = restore {
+                        return Err(KeyClientError::Invalid(format!(
+                            "Account replacement registration failed ({registration_error}); restoring the prior encrypted account also failed ({rollback_error})"
+                        )));
+                    }
+                    c.own_order = previous_order;
+                    c.persist_account_order();
+                    return Err(registration_error);
+                }
+            } else {
+                c.keys.save_new(key)?;
+                if let Err(registration_error) = c.register_own_account(account.clone()) {
+                    let rollback = c.keys.delete(&new_id);
+                    if let Err(rollback_error) = rollback {
+                        return Err(KeyClientError::Invalid(format!(
+                            "Account replacement registration failed ({registration_error}); removing the new persisted account also failed ({rollback_error})"
+                        )));
+                    }
+                    c.own_order = previous_order;
+                    c.persist_account_order();
+                    return Err(registration_error);
+                }
+
+                if !c.set_active_account(&new_id, true)? {
+                    let rollback = c.rollback_registered_account(&new_id);
+                    if let Err(rollback_error) = rollback {
+                        return Err(KeyClientError::Invalid(format!(
+                            "The replacement account could not be activated; rollback also failed ({rollback_error})"
+                        )));
+                    }
+                    return Err(KeyClientError::Invalid(
+                        "The replacement account could not be activated".into(),
+                    ));
+                }
+
+                if let Some(old_id) = current_id.as_deref() {
+                    if old_id != new_id {
+                        if let Err(removal_error) = c.remove_own_account(old_id) {
+                            let rollback = c.rollback_registered_account(&new_id);
+                            c.own_order = previous_order;
+                            c.persist_account_order();
+                            if let Err(rollback_error) = rollback {
+                                return Err(KeyClientError::Invalid(format!(
+                                    "Removing the previous account failed ({removal_error}); rolling back the replacement also failed ({rollback_error})"
+                                )));
+                            }
+                            return Err(removal_error);
+                        }
+                    }
                 }
             }
-            c.register_own_account(account.clone())?;
-            c.set_active_account(&new_id, true)?;
+
             c.emit(ClientEvent::NewAccount(account.to_json()?));
             Ok(result)
         })
@@ -577,6 +657,39 @@ impl<H: AccountHooks> KeyClient<H> {
         })
     }
 
+    /// Import a standalone keypair after validating deterministic mnemonic provenance and
+    /// vault authority through Majik Key 1.6.0. The account's previous lock state is preserved.
+    ///
+    /// The input contains plaintext key material and should be held in zeroizing types. This is
+    /// a trusted Rust API; the IPC surface accepts only a one-way import and exposes no private
+    /// key or private MJKC export.
+    pub fn add_account_keypair<'a, 'key: 'a>(
+        &mut self,
+        id: &str,
+        input: impl Into<MajikKeypairInput<'a, 'key>>,
+        mnemonic: &str,
+        passphrase: &str,
+    ) -> Result<KeyId> {
+        self.with_error_event("addAccountKeypair", Some(id), |c| {
+            c.keys.add_keypair(id, input, mnemonic, passphrase)
+        })
+    }
+
+    /// Compose independently stored keypairs into a detached MJKC v1 bundle.
+    ///
+    /// The account must be unlocked. The bundle owns zeroizing private buffers and remains
+    /// valid after the source account is locked. Call destroy() when finished. Generic MJKC
+    /// containers are not native RFC 10073 composite algorithms or cryptographic combiners.
+    pub fn compose_account_keypair(
+        &mut self,
+        id: &str,
+        key_ids: &[KeyId],
+    ) -> Result<MajikCompositeKeypair> {
+        self.with_error_event("composeAccountKeypair", Some(id), |c| {
+            c.keys.compose_keypair(id, key_ids)
+        })
+    }
+
     /// Export a locked, encrypted MJKKEY container. If the account was unlocked, emit the lock
     /// event after the core has locked it, including when serialization or persistence fails.
     pub fn export_account_mjkkey(&mut self, id: &str) -> Result<Vec<u8>> {
@@ -607,9 +720,9 @@ impl<H: AccountHooks> KeyClient<H> {
                 id: key.id().to_string(),
                 fingerprint: key.fingerprint().to_string(),
             };
-            c.keys.save(key)?;
-            c.register_own_account(account.clone())?;
-            c.emit(ClientEvent::NewAccount(account.to_json()?));
+            let serialized = account.to_json()?;
+            c.persist_and_register_new_account(key, account)?;
+            c.emit(ClientEvent::NewAccount(serialized));
             Ok(result)
         })
     }
@@ -622,15 +735,38 @@ impl<H: AccountHooks> KeyClient<H> {
     }
 
     pub fn remove_own_account(&mut self, id: &str) -> Result<bool> {
-        if !self.own_accounts.contains_key(id) {
+        let Some(contact) = self.own_accounts.get(id).cloned() else {
             return Ok(false);
-        }
+        };
+        let previous_order = self.own_order.clone();
+        let previous_active = self.own_order.first().cloned();
+
         self.hooks.on_account_removed(id)?;
-        self.keys.delete(id)?;
+        if let Err(error) = self.keys.delete(id) {
+            if let Err(rollback_error) = self.hooks.on_account_registered(&contact) {
+                self.own_order = previous_order;
+                self.persist_account_order();
+                return Err(KeyClientError::Invalid(format!(
+                    "Account removal failed ({error}); restoring the application registration also failed ({rollback_error})"
+                )));
+            }
+            self.own_order = previous_order;
+            self.persist_account_order();
+            return Err(error);
+        }
+
         self.own_accounts.remove(id);
-        self.own_order.retain(|x| x != id);
+        self.own_order.retain(|account_id| account_id != id);
         self.persist_account_order();
         self.emit(ClientEvent::RemovedAccount(id.to_string()));
+
+        if previous_active.as_deref() == Some(id) {
+            let active = self.active_account_json()?;
+            self.emit(ClientEvent::ActiveAccountChange {
+                active,
+                previous: previous_active,
+            });
+        }
         Ok(true)
     }
 
@@ -650,10 +786,44 @@ impl<H: AccountHooks> KeyClient<H> {
         Ok(())
     }
 
+    /// Persist and register a newly-created account as one compensating transaction.
+    fn persist_and_register_new_account(
+        &mut self,
+        key: MajikKey,
+        account: MajikContact,
+    ) -> Result<()> {
+        let id = key.id().to_string();
+        self.keys.save_new(key)?;
+
+        if let Err(registration_error) = self.register_own_account(account) {
+            if let Err(rollback_error) = self.keys.delete(&id) {
+                return Err(KeyClientError::Invalid(format!(
+                    "Account registration failed ({registration_error}); removing the newly persisted key also failed ({rollback_error})"
+                )));
+            }
+            return Err(registration_error);
+        }
+        Ok(())
+    }
+
+    /// Undo a newly registered account when a later step in a replacement transaction fails.
+    fn rollback_registered_account(&mut self, id: &str) -> Result<()> {
+        if self.own_accounts.contains_key(id) {
+            self.hooks.on_account_removed(id)?;
+        }
+        self.keys.delete(id)?;
+        self.own_accounts.remove(id);
+        self.own_order.retain(|account_id| account_id != id);
+        self.persist_account_order();
+        Ok(())
+    }
+
     fn register_own_account(&mut self, account: MajikContact) -> Result<()> {
         let had_active = self.get_active_account().is_some();
         let id = account.id().to_string();
-        let is_new = !self.own_accounts.contains_key(&id);
+        let previous_account = self.own_accounts.get(&id).cloned();
+        let previous_order = self.own_order.clone();
+        let is_new = previous_account.is_none();
 
         self.own_accounts.insert(id.clone(), account.clone());
         if is_new && had_active {
@@ -661,12 +831,28 @@ impl<H: AccountHooks> KeyClient<H> {
             self.persist_account_order();
         }
 
-        if let Err(e) = self.hooks.on_account_registered(&account) {
-            if is_new {
+        if let Err(error) = self.hooks.on_account_registered(&account) {
+            if let Some(previous) = previous_account {
+                self.own_accounts.insert(id.clone(), previous.clone());
+                let hook_rollback = self.hooks.on_account_registered(&previous);
+                self.own_order = previous_order;
+                self.persist_account_order();
+                if let Err(rollback_error) = hook_rollback {
+                    return Err(KeyClientError::Invalid(format!(
+                        "Account registration failed ({error}); restoring the previous application contact also failed ({rollback_error})"
+                    )));
+                }
+            } else {
                 self.own_accounts.remove(&id);
-                self.own_order.retain(|x| x != &id);
+                self.own_order = previous_order;
+                self.persist_account_order();
+                if let Err(rollback_error) = self.hooks.on_account_removed(&id) {
+                    return Err(KeyClientError::Invalid(format!(
+                        "Account registration failed ({error}); clearing partial application registration also failed ({rollback_error})"
+                    )));
+                }
             }
-            return Err(e);
+            return Err(error);
         }
 
         if !had_active {

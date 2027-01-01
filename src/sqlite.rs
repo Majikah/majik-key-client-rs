@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use majik_key::MajikKeyJson;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 
 use crate::error::{KeyClientError, Result};
 use crate::schema::{SCHEMA_MAJIK_CLIENT_STATE, SCHEMA_MAJIK_KEYS};
@@ -68,6 +68,23 @@ fn parse_key_row(id: &str, json: &str) -> Result<MajikKeyJson> {
 }
 
 impl KeystoreRepo for SqliteKeystoreRepo {
+    fn insert(&self, key: &MajikKeyJson) -> Result<()> {
+        let guard = lock(&self.conn)?;
+        let json = serde_json::to_string(key)?;
+        match guard.execute(
+            "INSERT INTO majik_keys (id, json, timestamp, public_key) VALUES (?1, ?2, ?3, ?4)",
+            params![key.id, json, key.timestamp, key.public_key],
+        ) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == ErrorCode::ConstraintViolation =>
+            {
+                Err(KeyClientError::DuplicateAccount)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn save(&self, key: &MajikKeyJson) -> Result<()> {
         let guard = lock(&self.conn)?;
         upsert_key(&guard, key)

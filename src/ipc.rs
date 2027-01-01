@@ -12,7 +12,7 @@
 
 use majik_key::{
     KeyId, KeyInfo, MajikContact, MajikContactMeta, MajikKey, MajikKeyCreateOptions, MajikKeyJson,
-    MnemonicLanguage, SerializedIdentity, SerializedMajikContactV2,
+    MajikKeypairJsonInput, MnemonicLanguage, SerializedIdentity, SerializedMajikContactV2,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -104,6 +104,22 @@ pub struct AddAccountKeysArgs {
     pub id: String,
     #[zeroize(skip)]
     pub key_ids: Vec<KeyId>,
+    pub mnemonic: String,
+    pub passphrase: String,
+}
+
+/// Import a standalone keypair into an existing account.
+///
+/// The input contains plaintext private-key bytes. It is accepted only on this
+/// inbound IPC path; no IPC command exports standalone private material or a
+/// private MJKC bundle back to the webview.
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct AddAccountKeypairArgs {
+    #[zeroize(skip)]
+    pub id: String,
+    #[zeroize(skip)]
+    pub input: MajikKeypairJsonInput,
     pub mnemonic: String,
     pub passphrase: String,
 }
@@ -390,6 +406,18 @@ pub fn add_account_keys<H: AccountHooks>(
     args: &AddAccountKeysArgs,
 ) -> Result<Vec<KeyId>> {
     c.add_account_keys(&args.id, &args.key_ids, &args.mnemonic, &args.passphrase)
+}
+
+/// Import a standalone keypair into an existing account.
+///
+/// The core verifies the complete pair against the destination account's
+/// original mnemonic and vault passphrase. Private key bytes enter Rust but
+/// are never returned to the webview.
+pub fn add_account_keypair<H: AccountHooks>(
+    c: &mut KeyClient<H>,
+    args: &AddAccountKeypairArgs,
+) -> Result<KeyId> {
+    c.add_account_keypair(&args.id, &args.input, &args.mnemonic, &args.passphrase)
 }
 
 /// Export a locked encrypted MJKKEY container. Private key bytes never leave the Rust account model.
