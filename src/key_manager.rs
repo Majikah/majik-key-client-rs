@@ -304,6 +304,26 @@ impl KeyManager {
         }
     }
 
+    /// Restore a previously exported encrypted account snapshot after a higher-level
+    /// transaction fails. If the optional passphrase is valid, the restored cache is unlocked;
+    /// otherwise it remains safely locked.
+    pub fn restore_from_json(
+        &mut self,
+        snapshot: &MajikKeyJson,
+        passphrase: Option<&str>,
+    ) -> Result<()> {
+        let mut restored = MajikKey::from_json(snapshot)?;
+        if let Some(passphrase) = passphrase {
+            if restored.verify(passphrase) {
+                restored.unlock(passphrase)?;
+            }
+        }
+
+        self.upsert_cache(restored);
+        self.repo.save(snapshot)?;
+        Ok(())
+    }
+
     pub fn get_account(&mut self, id: &str) -> Result<&MajikKey> {
         let i = self.require_index(id)?;
         Ok(&self.cache[i])
